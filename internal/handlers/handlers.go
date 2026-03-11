@@ -2,11 +2,22 @@
 package handlers
 
 import (
+	"net/url"
+
 	"github.com/gofiber/fiber/v2"
 	"github.com/Turbootzz/vaultwarden-api/internal/validators"
 	"github.com/Turbootzz/vaultwarden-api/internal/vaultwarden"
 	"github.com/Turbootzz/vaultwarden-api/pkg/logger"
 )
+
+// decodeName URL-decodes a path parameter (Fiber does not auto-decode).
+func decodeName(raw string) string {
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		return raw
+	}
+	return decoded
+}
 
 // Handler contains all HTTP handlers.
 type Handler struct {
@@ -30,7 +41,7 @@ func (h *Handler) HealthCheck(c *fiber.Ctx) error {
 
 // GetSecret handles GET /secret/:name.
 func (h *Handler) GetSecret(c *fiber.Ctx) error {
-	secretName := c.Params("name")
+	secretName := decodeName(c.Params("name"))
 
 	if secretName == "" {
 		logger.Warn.Println("Secret name not provided")
@@ -62,7 +73,7 @@ func (h *Handler) GetSecret(c *fiber.Ctx) error {
 
 // GetItem handles GET /item/:name — returns the full decrypted item.
 func (h *Handler) GetItem(c *fiber.Ctx) error {
-	itemName := c.Params("name")
+	itemName := decodeName(c.Params("name"))
 
 	if itemName == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{

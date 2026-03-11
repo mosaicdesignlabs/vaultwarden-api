@@ -8,7 +8,7 @@ import (
 
 const SecretNameMaxLength = 255
 
-var SecretNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_\-\./]*[a-zA-Z0-9]$`)
+var SecretNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _\-\./()@]*[a-zA-Z0-9)]$`)
 
 func IsValidSecretName(name string) bool {
 	if len(name) == 0 || len(name) > SecretNameMaxLength {
