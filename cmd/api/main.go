@@ -115,6 +115,8 @@ func main() {
 	api.Use(auth.Middleware(cfg.APIKey))
 
 	api.Get("/secret/:name", h.GetSecret)
+	api.Get("/item/:name", h.GetItem)
+	api.Get("/items", h.ListItems)
 	api.Post("/refresh", h.RefreshCache)
 
 	// Graceful shutdown.

@@ -60,6 +60,51 @@ func (h *Handler) GetSecret(c *fiber.Ctx) error {
 	})
 }
 
+// GetItem handles GET /item/:name — returns the full decrypted item.
+func (h *Handler) GetItem(c *fiber.Ctx) error {
+	itemName := c.Params("name")
+
+	if itemName == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "item name is required",
+		})
+	}
+
+	if !validators.IsValidSecretName(itemName) {
+		logger.Warn.Printf("Invalid item name format attempted from IP: %s", c.IP())
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid item name format",
+		})
+	}
+
+	item, err := h.vaultClient.GetItem(itemName)
+	if err != nil {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
+			"error": "item not found",
+		})
+	}
+
+	result := fiber.Map{
+		"name":     item.Name,
+		"type":     item.Type,
+		"username": item.Username,
+		"password": item.Password,
+		"uri":      item.URI,
+		"notes":    item.Notes,
+	}
+	if len(item.Fields) > 0 {
+		result["fields"] = item.Fields
+	}
+
+	return c.JSON(result)
+}
+
+// ListItems handles GET /items — returns names and types (no secrets).
+func (h *Handler) ListItems(c *fiber.Ctx) error {
+	items := h.vaultClient.ListItems()
+	return c.JSON(items)
+}
+
 // RefreshCache handles POST /refresh.
 func (h *Handler) RefreshCache(c *fiber.Ctx) error {
 	h.vaultClient.ClearCache()

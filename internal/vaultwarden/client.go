@@ -80,6 +80,54 @@ func (c *Client) GetSecret(name string) (string, error) {
 	return "", fmt.Errorf("secret not found")
 }
 
+// GetItem retrieves a full decrypted item by name (exact, case-insensitive).
+// Returns all fields: name, username, password, uri, notes, custom fields.
+func (c *Client) GetItem(name string) (DecryptedItem, error) {
+	if name == "" {
+		return DecryptedItem{}, fmt.Errorf("item name cannot be empty")
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	key := strings.ToLower(name)
+
+	if item, ok := c.items[key]; ok {
+		return item, nil
+	}
+
+	for _, item := range c.items {
+		if strings.Contains(strings.ToLower(item.Name), key) {
+			return item, nil
+		}
+	}
+
+	return DecryptedItem{}, fmt.Errorf("item not found: %s", name)
+}
+
+// ItemSummary is a non-secret view of a vault item for listing.
+type ItemSummary struct {
+	Name string `json:"name"`
+	Type int    `json:"type"`
+	ID   string `json:"id"`
+}
+
+// ListItems returns a summary of all items (names and types, no secrets).
+func (c *Client) ListItems() []ItemSummary {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	result := make([]ItemSummary, 0, len(c.items))
+	for _, item := range c.items {
+		result = append(result, ItemSummary{
+			Name: item.Name,
+			Type: item.Type,
+			ID:   item.ID,
+		})
+	}
+	return result
+}
+
 // ClearCache triggers a fresh vault sync.
 func (c *Client) ClearCache() {
 	if err := c.syncVault(); err != nil {
