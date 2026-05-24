@@ -128,6 +128,25 @@ func (c *Client) ListItems() []ItemSummary {
 	return result
 }
 
+// SearchItems returns summaries of all items whose name contains the query (case-insensitive).
+func (c *Client) SearchItems(query string) []ItemSummary {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	q := strings.ToLower(query)
+	var results []ItemSummary
+	for _, item := range c.items {
+		if strings.Contains(strings.ToLower(item.Name), q) {
+			results = append(results, ItemSummary{
+				Name: item.Name,
+				Type: item.Type,
+				ID:   item.ID,
+			})
+		}
+	}
+	return results
+}
+
 // ClearCache triggers a fresh vault sync.
 func (c *Client) ClearCache() {
 	if err := c.syncVault(); err != nil {
@@ -185,13 +204,16 @@ func (c *Client) backgroundSync() {
 }
 
 // extractSecret extracts the most relevant secret value from a decrypted item.
-// Priority: password > field named "value"/"secret"/"api_key" > notes > first field.
+// For cards: returns card number. For logins: password > named fields > notes > first field.
 func extractSecret(item DecryptedItem) string {
+	if item.Type == CipherTypeCard && item.CardNumber != "" {
+		return item.CardNumber
+	}
+
 	if item.Password != "" {
 		return item.Password
 	}
 
-	// Check custom fields by priority.
 	for _, name := range []string{"value", "secret", "api_key", "apikey", "token"} {
 		if v, ok := item.Fields[name]; ok && v != "" {
 			return v
@@ -202,7 +224,6 @@ func extractSecret(item DecryptedItem) string {
 		return item.Notes
 	}
 
-	// Return first non-empty field value.
 	for _, v := range item.Fields {
 		if v != "" {
 			return v

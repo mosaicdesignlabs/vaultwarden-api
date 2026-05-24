@@ -70,6 +70,7 @@ type SyncCipher struct {
 type SyncLogin struct {
 	Username *string `json:"username"`
 	Password *string `json:"password"`
+	Totp     *string `json:"totp"`
 	URI      *string `json:"uri"`
 	URIs     []struct {
 		URI *string `json:"uri"`
@@ -79,7 +80,10 @@ type SyncLogin struct {
 // SyncCard contains encrypted card data.
 type SyncCard struct {
 	CardholderName *string `json:"cardholderName"`
+	Brand          *string `json:"brand"`
 	Number         *string `json:"number"`
+	ExpMonth       *string `json:"expMonth"`
+	ExpYear        *string `json:"expYear"`
 	Code           *string `json:"code"`
 }
 
@@ -369,7 +373,16 @@ type DecryptedItem struct {
 	Password string
 	Notes    string
 	URI      string
+	TOTP     string
 	Fields   map[string]string
+
+	// Card-specific fields (populated when Type == CipherTypeCard).
+	CardholderName string
+	CardBrand      string
+	CardNumber     string
+	CardExpMonth   string
+	CardExpYear    string
+	CardCode       string
 }
 
 // decryptCipher decrypts a single vault cipher into a DecryptedItem.
@@ -402,6 +415,30 @@ func decryptCipher(c SyncCipher, key SymmetricKey) (DecryptedItem, error) {
 		}
 		if item.URI == "" && len(c.Login.URIs) > 0 && c.Login.URIs[0].URI != nil {
 			item.URI, _ = DecryptStr(*c.Login.URIs[0].URI, key)
+		}
+		if c.Login.Totp != nil {
+			item.TOTP, _ = DecryptStr(*c.Login.Totp, key)
+		}
+	}
+
+	if c.Card != nil {
+		if c.Card.CardholderName != nil {
+			item.CardholderName, _ = DecryptStr(*c.Card.CardholderName, key)
+		}
+		if c.Card.Brand != nil {
+			item.CardBrand, _ = DecryptStr(*c.Card.Brand, key)
+		}
+		if c.Card.Number != nil {
+			item.CardNumber, _ = DecryptStr(*c.Card.Number, key)
+		}
+		if c.Card.ExpMonth != nil {
+			item.CardExpMonth, _ = DecryptStr(*c.Card.ExpMonth, key)
+		}
+		if c.Card.ExpYear != nil {
+			item.CardExpYear, _ = DecryptStr(*c.Card.ExpYear, key)
+		}
+		if c.Card.Code != nil {
+			item.CardCode, _ = DecryptStr(*c.Card.Code, key)
 		}
 	}
 

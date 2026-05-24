@@ -117,6 +117,7 @@ func main() {
 	api.Get("/secret/:name", h.GetSecret)
 	api.Get("/item/:name", h.GetItem)
 	api.Get("/items", h.ListItems)
+	api.Get("/search", h.SearchItems)
 	api.Post("/refresh", h.RefreshCache)
 
 	// Graceful shutdown.

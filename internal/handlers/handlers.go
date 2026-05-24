@@ -103,8 +103,21 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 		"uri":      item.URI,
 		"notes":    item.Notes,
 	}
+	if item.TOTP != "" {
+		result["totp"] = item.TOTP
+	}
 	if len(item.Fields) > 0 {
 		result["fields"] = item.Fields
+	}
+	if item.CardNumber != "" || item.CardholderName != "" {
+		result["card"] = fiber.Map{
+			"cardholderName": item.CardholderName,
+			"brand":          item.CardBrand,
+			"number":         item.CardNumber,
+			"expMonth":       item.CardExpMonth,
+			"expYear":        item.CardExpYear,
+			"code":           item.CardCode,
+		}
 	}
 
 	return c.JSON(result)
@@ -113,6 +126,19 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 // ListItems handles GET /items — returns names and types (no secrets).
 func (h *Handler) ListItems(c *fiber.Ctx) error {
 	items := h.vaultClient.ListItems()
+	return c.JSON(items)
+}
+
+// SearchItems handles GET /search?q=keyword — returns matching items by keyword (no secrets).
+func (h *Handler) SearchItems(c *fiber.Ctx) error {
+	query := c.Query("q")
+	if query == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "query parameter 'q' is required",
+		})
+	}
+
+	items := h.vaultClient.SearchItems(query)
 	return c.JSON(items)
 }
 
