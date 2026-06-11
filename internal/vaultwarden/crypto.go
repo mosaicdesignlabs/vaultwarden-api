@@ -262,6 +262,30 @@ func DecryptSymmetricKey(encryptedKey string, masterKey []byte) (SymmetricKey, e
 	}, nil
 }
 
+// DecryptItemKey decrypts a per-cipher ("individual item") encryption key.
+// The wrapped key is an AES CipherString encrypted with the user or org
+// symmetric key; it decrypts to 64 bytes (32 enc + 32 mac).
+func DecryptItemKey(encryptedItemKey string, key SymmetricKey) (SymmetricKey, error) {
+	cs, err := ParseCipherString(encryptedItemKey)
+	if err != nil {
+		return SymmetricKey{}, fmt.Errorf("parse item key: %w", err)
+	}
+
+	decrypted, err := cs.Decrypt(key)
+	if err != nil {
+		return SymmetricKey{}, fmt.Errorf("decrypt item key: %w", err)
+	}
+
+	if len(decrypted) != 64 {
+		return SymmetricKey{}, fmt.Errorf("unexpected item key length: %d (expected 64)", len(decrypted))
+	}
+
+	return SymmetricKey{
+		EncKey: decrypted[:32],
+		MacKey: decrypted[32:],
+	}, nil
+}
+
 // DecryptRSA decrypts a CipherString using an RSA private key (OAEP).
 // Supports type 3 (SHA-256) and type 4 (SHA-1).
 func (cs *CipherString) DecryptRSA(privateKey *rsa.PrivateKey) ([]byte, error) {

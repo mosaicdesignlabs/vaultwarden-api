@@ -59,7 +59,12 @@ type SyncCipher struct {
 	ID             string      `json:"id"`
 	Type           int         `json:"type"`
 	OrganizationID *string     `json:"organizationId"`
-	Name           string      `json:"name"`
+	// Key is the optional per-cipher encryption key (newer Bitwarden clients
+	// encrypt item data with an individual key, itself encrypted with the
+	// user/org key). When present, all item fields must be decrypted with
+	// this key instead of the user/org key.
+	Key  *string `json:"key"`
+	Name string  `json:"name"`
 	Notes          *string     `json:"notes"`
 	Login          *SyncLogin  `json:"login"`
 	Card           *SyncCard   `json:"card"`
@@ -352,9 +357,19 @@ func (ac *APIClient) Sync() ([]DecryptedItem, error) {
 			}
 		}
 
+		// Unwrap the per-cipher key if this item uses one.
+		if c.Key != nil && *c.Key != "" {
+			itemKey, err := DecryptItemKey(*c.Key, decryptKey)
+			if err != nil {
+				logger.Warn.Printf("Failed to decrypt item key for cipher %s: %v", c.ID, err)
+				continue
+			}
+			decryptKey = itemKey
+		}
+
 		item, err := decryptCipher(c, decryptKey)
 		if err != nil {
-			logger.Debug.Printf("Failed to decrypt cipher %s: %v", c.ID, err)
+			logger.Warn.Printf("Failed to decrypt cipher %s: %v", c.ID, err)
 			continue
 		}
 		items = append(items, item)
