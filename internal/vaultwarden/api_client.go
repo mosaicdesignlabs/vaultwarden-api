@@ -1,6 +1,7 @@
 package vaultwarden
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -68,6 +69,7 @@ type SyncCipher struct {
 	Notes          *string     `json:"notes"`
 	Login          *SyncLogin  `json:"login"`
 	Card           *SyncCard   `json:"card"`
+	SSHKey         *SyncSSHKey `json:"sshKey"`
 	Fields         []SyncField `json:"fields"`
 }
 
@@ -92,6 +94,13 @@ type SyncCard struct {
 	Code           *string `json:"code"`
 }
 
+// SyncSSHKey contains encrypted SSH key data (cipher type 5).
+type SyncSSHKey struct {
+	PrivateKey     *string `json:"privateKey"`
+	PublicKey      *string `json:"publicKey"`
+	KeyFingerprint *string `json:"keyFingerprint"`
+}
+
 // SyncField contains encrypted custom field data.
 type SyncField struct {
 	Name  *string `json:"name"`
@@ -105,6 +114,7 @@ const (
 	CipherTypeSecureNote = 2
 	CipherTypeCard       = 3
 	CipherTypeIdentity   = 4
+	CipherTypeSSHKey     = 5
 )
 
 // APIClient communicates directly with the Vaultwarden HTTP API.
@@ -122,6 +132,7 @@ type APIClient struct {
 	refreshToken string
 	tokenExpiry  time.Time
 	symKey       SymmetricKey
+	orgKeys      map[string]SymmetricKey // keyed by organization ID
 }
 
 // NewAPIClient creates a new Vaultwarden API client.
@@ -137,6 +148,7 @@ func NewAPIClient(baseURL, email, password, clientID, clientSecret string) *APIC
 			Timeout: 30 * time.Second,
 		},
 		deviceID: uuid.New().String(),
+		orgKeys:  make(map[string]SymmetricKey),
 	}
 }
 
@@ -289,6 +301,11 @@ func (ac *APIClient) Sync() ([]DecryptedItem, error) {
 		return nil, fmt.Errorf("create sync request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	// Advertise a modern client so Vaultwarden includes newer cipher types
+	// (e.g. SSH keys, type 5) that it strips for clients that don't claim
+	// support via these headers.
+	req.Header.Set("Bitwarden-Client-Version", "2025.6.0")
+	req.Header.Set("Bitwarden-Client-Name", "cli")
 
 	resp, err := ac.httpClient.Do(req)
 	if err != nil {
@@ -342,6 +359,11 @@ func (ac *APIClient) Sync() ([]DecryptedItem, error) {
 			logger.Info.Printf("Decrypted %d organization key(s)", len(orgKeys))
 		}
 	}
+
+	// Cache org keys so writes (UpdateCipherFields) can resolve them later.
+	ac.mu.Lock()
+	ac.orgKeys = orgKeys
+	ac.mu.Unlock()
 
 	// Decrypt all ciphers.
 	items := make([]DecryptedItem, 0, len(syncResp.Ciphers))
@@ -398,6 +420,11 @@ type DecryptedItem struct {
 	CardExpMonth   string
 	CardExpYear    string
 	CardCode       string
+
+	// SSH-key fields (populated when Type == CipherTypeSSHKey).
+	SSHPrivateKey  string
+	SSHPublicKey   string
+	SSHFingerprint string
 }
 
 // decryptCipher decrypts a single vault cipher into a DecryptedItem.
@@ -454,6 +481,18 @@ func decryptCipher(c SyncCipher, key SymmetricKey) (DecryptedItem, error) {
 		}
 		if c.Card.Code != nil {
 			item.CardCode, _ = DecryptStr(*c.Card.Code, key)
+		}
+	}
+
+	if c.SSHKey != nil {
+		if c.SSHKey.PrivateKey != nil {
+			item.SSHPrivateKey, _ = DecryptStr(*c.SSHKey.PrivateKey, key)
+		}
+		if c.SSHKey.PublicKey != nil {
+			item.SSHPublicKey, _ = DecryptStr(*c.SSHKey.PublicKey, key)
+		}
+		if c.SSHKey.KeyFingerprint != nil {
+			item.SSHFingerprint, _ = DecryptStr(*c.SSHKey.KeyFingerprint, key)
 		}
 	}
 
@@ -585,4 +624,218 @@ func (ac *APIClient) fetchProfileKey() (string, error) {
 	}
 
 	return syncResp.Profile.Key, nil
+}
+
+// --- Writing values back to the vault -------------------------------------
+
+// UpdatableFields are the login/item fields UpdateCipherFields can modify.
+// Keys: "password", "username", "uri", "totp", "notes", "name".
+var UpdatableFields = []string{"password", "username", "uri", "totp", "notes", "name"}
+
+// keyForCipher resolves the symmetric key that a cipher's fields are encrypted
+// with: the user key, or the org key when the cipher belongs to an org, then
+// the per-cipher item key when the cipher carries its own "key".
+func (ac *APIClient) keyForCipher(orgID, cipherKey string) (SymmetricKey, error) {
+	ac.mu.RLock()
+	base := ac.symKey
+	var found bool
+	if orgID != "" {
+		if k, ok := ac.orgKeys[orgID]; ok {
+			base = k
+			found = true
+		}
+	}
+	ac.mu.RUnlock()
+
+	if orgID != "" && !found {
+		return SymmetricKey{}, fmt.Errorf("no org key cached for organization %s (sync first)", orgID)
+	}
+	if cipherKey != "" {
+		return DecryptItemKey(cipherKey, base)
+	}
+	return base, nil
+}
+
+// getCipherRaw fetches the still-encrypted cipher object from the server.
+func (ac *APIClient) getCipherRaw(id string) (map[string]interface{}, error) {
+	ac.mu.RLock()
+	token := ac.accessToken
+	ac.mu.RUnlock()
+
+	req, err := http.NewRequest("GET", ac.baseURL+"/api/ciphers/"+id, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create get cipher request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("get cipher request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("get cipher failed (HTTP %d): %s", resp.StatusCode, string(body))
+	}
+
+	var m map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		return nil, fmt.Errorf("decode cipher: %w", err)
+	}
+	return m, nil
+}
+
+// putCipher writes a full cipher request model back to the server.
+func (ac *APIClient) putCipher(id string, body map[string]interface{}) error {
+	ac.mu.RLock()
+	token := ac.accessToken
+	ac.mu.RUnlock()
+
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal cipher: %w", err)
+	}
+
+	req, err := http.NewRequest("PUT", ac.baseURL+"/api/ciphers/"+id, bytes.NewReader(buf))
+	if err != nil {
+		return fmt.Errorf("create put cipher request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("put cipher request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("put cipher failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+// UpdateCipherFields re-encrypts and writes the requested fields of an existing
+// cipher. Only the named fields are re-encrypted; every other encrypted value
+// (custom fields, card/identity data, untouched login fields, URIs) is passed
+// back to the server verbatim, so unrelated data cannot be corrupted.
+func (ac *APIClient) UpdateCipherFields(id string, updates map[string]string) error {
+	if len(updates) == 0 {
+		return fmt.Errorf("no fields to update")
+	}
+	if err := ac.EnsureValidToken(); err != nil {
+		return fmt.Errorf("ensure token: %w", err)
+	}
+
+	cur, err := ac.getCipherRaw(id)
+	if err != nil {
+		return err
+	}
+
+	orgID := asString(cur["organizationId"])
+	cipherKey := asString(cur["key"])
+	key, err := ac.keyForCipher(orgID, cipherKey)
+	if err != nil {
+		return fmt.Errorf("resolve cipher key: %w", err)
+	}
+	enc := func(plain string) (string, error) { return EncryptStr(plain, key) }
+
+	// Pass through unchanged encrypted fields verbatim.
+	body := map[string]interface{}{
+		"type":                  cur["type"],
+		"organizationId":        cur["organizationId"],
+		"folderId":              cur["folderId"],
+		"favorite":              cur["favorite"],
+		"reprompt":              cur["reprompt"],
+		"name":                  cur["name"],
+		"notes":                 cur["notes"],
+		"fields":                cur["fields"],
+		"card":                  cur["card"],
+		"identity":              cur["identity"],
+		"key":                   cur["key"],
+		"lastKnownRevisionDate": cur["revisionDate"],
+	}
+
+	if v, ok := updates["name"]; ok {
+		e, err := enc(v)
+		if err != nil {
+			return err
+		}
+		body["name"] = e
+	}
+	if v, ok := updates["notes"]; ok {
+		e, err := enc(v)
+		if err != nil {
+			return err
+		}
+		body["notes"] = e
+	}
+
+	// Login subfields (only for login-type ciphers).
+	if int(asFloat(cur["type"])) == CipherTypeLogin {
+		login, _ := cur["login"].(map[string]interface{})
+		if login == nil {
+			login = map[string]interface{}{}
+		}
+		outLogin := map[string]interface{}{
+			"username": login["username"],
+			"password": login["password"],
+			"totp":     login["totp"],
+		}
+		// Preserve existing URIs verbatim (normalized to {uri, match}).
+		if uris, ok := login["uris"].([]interface{}); ok {
+			norm := make([]interface{}, 0, len(uris))
+			for _, u := range uris {
+				um, _ := u.(map[string]interface{})
+				if um == nil {
+					continue
+				}
+				norm = append(norm, map[string]interface{}{"uri": um["uri"], "match": um["match"]})
+			}
+			outLogin["uris"] = norm
+		}
+		if v, ok := updates["username"]; ok {
+			if e, err := enc(v); err == nil {
+				outLogin["username"] = e
+			} else {
+				return err
+			}
+		}
+		if v, ok := updates["password"]; ok {
+			if e, err := enc(v); err == nil {
+				outLogin["password"] = e
+			} else {
+				return err
+			}
+		}
+		if v, ok := updates["totp"]; ok {
+			if e, err := enc(v); err == nil {
+				outLogin["totp"] = e
+			} else {
+				return err
+			}
+		}
+		if v, ok := updates["uri"]; ok {
+			e, err := enc(v)
+			if err != nil {
+				return err
+			}
+			outLogin["uris"] = []interface{}{map[string]interface{}{"uri": e, "match": nil}}
+		}
+		body["login"] = outLogin
+	}
+
+	return ac.putCipher(id, body)
+}
+
+func asString(v interface{}) string {
+	s, _ := v.(string)
+	return s
+}
+
+func asFloat(v interface{}) float64 {
+	f, _ := v.(float64)
+	return f
 }

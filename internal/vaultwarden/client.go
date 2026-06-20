@@ -147,6 +147,26 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 	return results
 }
 
+// UpdateItem re-encrypts and writes the given fields of an existing item
+// (looked up by exact or partial name), then re-syncs so the cache reflects
+// the change. Returns the refreshed item.
+func (c *Client) UpdateItem(name string, updates map[string]string) (DecryptedItem, error) {
+	item, err := c.GetItem(name)
+	if err != nil {
+		return DecryptedItem{}, err
+	}
+
+	if err := c.api.UpdateCipherFields(item.ID, updates); err != nil {
+		return DecryptedItem{}, err
+	}
+
+	if err := c.syncVault(); err != nil {
+		logger.Warn.Printf("post-update vault sync failed: %v", err)
+	}
+
+	return c.GetItem(name)
+}
+
 // ClearCache triggers a fresh vault sync.
 func (c *Client) ClearCache() {
 	if err := c.syncVault(); err != nil {
@@ -208,6 +228,10 @@ func (c *Client) backgroundSync() {
 func extractSecret(item DecryptedItem) string {
 	if item.Type == CipherTypeCard && item.CardNumber != "" {
 		return item.CardNumber
+	}
+
+	if item.Type == CipherTypeSSHKey && item.SSHPrivateKey != "" {
+		return item.SSHPrivateKey
 	}
 
 	if item.Password != "" {

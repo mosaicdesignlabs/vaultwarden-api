@@ -116,6 +116,7 @@ func main() {
 
 	api.Get("/secret/:name", h.GetSecret)
 	api.Get("/item/:name", h.GetItem)
+	api.Post("/item/:name", h.UpdateItem)
 	api.Get("/items", h.ListItems)
 	api.Get("/search", h.SearchItems)
 	api.Post("/refresh", h.RefreshCache)

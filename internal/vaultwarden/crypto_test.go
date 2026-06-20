@@ -204,6 +204,54 @@ func TestDecrypt_Type2_RoundTrip(t *testing.T) {
 	}
 }
 
+func TestEncrypt_RoundTrip(t *testing.T) {
+	encKey := make([]byte, 32)
+	macKey := make([]byte, 32)
+	for i := range encKey {
+		encKey[i] = byte(i + 7)
+	}
+	for i := range macKey {
+		macKey[i] = byte(i + 70)
+	}
+	key := SymmetricKey{EncKey: encKey, MacKey: macKey}
+
+	cases := []string{
+		"",
+		"a",
+		"BleachSnortCarnation23",
+		"exactly-sixteen!",                  // 16 bytes — forces a full padding block
+		"a longer secret value with spaces and symbols !@#$%^&*",
+	}
+	for _, plain := range cases {
+		enc, err := EncryptStr(plain, key)
+		if err != nil {
+			t.Fatalf("encrypt %q: %v", plain, err)
+		}
+		if !strings.HasPrefix(enc, "2.") {
+			t.Errorf("expected type-2 cipher string, got %q", enc)
+		}
+		got, err := DecryptStr(enc, key)
+		if err != nil {
+			t.Fatalf("decrypt %q: %v", plain, err)
+		}
+		if got != plain {
+			t.Errorf("round-trip mismatch: got %q, want %q", got, plain)
+		}
+	}
+
+	// Two encryptions of the same plaintext must differ (random IV).
+	a, _ := EncryptStr("same", key)
+	b, _ := EncryptStr("same", key)
+	if a == b {
+		t.Error("expected different ciphertexts for repeated encryption (random IV)")
+	}
+
+	// Wrong MAC key must fail to decrypt.
+	if _, err := DecryptStr(a, SymmetricKey{EncKey: encKey, MacKey: make([]byte, 32)}); err == nil {
+		t.Error("expected MAC failure with wrong mac key")
+	}
+}
+
 func TestDecrypt_MACVerificationFails(t *testing.T) {
 	encKey := make([]byte, 32)
 	macKey := make([]byte, 32)

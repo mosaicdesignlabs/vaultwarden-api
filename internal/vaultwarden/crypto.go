@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -152,6 +153,65 @@ func (cs *CipherString) Decrypt(key SymmetricKey) ([]byte, error) {
 	}
 
 	return plaintext, nil
+}
+
+// Encrypt encrypts plaintext into a type-2 (AES-CBC-256 + HMAC-SHA256)
+// Bitwarden CipherString: "2.<iv>|<ciphertext>|<mac>". This is the inverse of
+// (*CipherString).Decrypt and is used when writing values back to the vault.
+func Encrypt(plaintext []byte, key SymmetricKey) (string, error) {
+	if len(key.EncKey) != 32 {
+		return "", fmt.Errorf("invalid enc key length: %d (expected 32)", len(key.EncKey))
+	}
+	if len(key.MacKey) == 0 {
+		return "", errors.New("MAC key required for type 2 encryption")
+	}
+
+	block, err := aes.NewCipher(key.EncKey)
+	if err != nil {
+		return "", fmt.Errorf("aes cipher: %w", err)
+	}
+
+	iv := make([]byte, aes.BlockSize)
+	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
+		return "", fmt.Errorf("generate iv: %w", err)
+	}
+
+	padded := pkcs7Pad(plaintext, aes.BlockSize)
+	ct := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ct, padded)
+
+	mac := hmac.New(sha256.New, key.MacKey)
+	mac.Write(iv)
+	mac.Write(ct)
+	macBytes := mac.Sum(nil)
+
+	return fmt.Sprintf("%d.%s|%s|%s",
+		EncTypeAesCbc256_HmacSha256_B64,
+		base64.StdEncoding.EncodeToString(iv),
+		base64.StdEncoding.EncodeToString(ct),
+		base64.StdEncoding.EncodeToString(macBytes),
+	), nil
+}
+
+// EncryptStr is a convenience wrapper around Encrypt for string values.
+func EncryptStr(s string, key SymmetricKey) (string, error) {
+	return Encrypt([]byte(s), key)
+}
+
+// pkcs7Pad adds PKCS#7 padding so the data is a multiple of blockSize. When the
+// input is already block-aligned, a full block of padding is appended (per the
+// PKCS#7 spec) so unpadding is unambiguous.
+func pkcs7Pad(data []byte, blockSize int) []byte {
+	padLen := blockSize - (len(data) % blockSize)
+	if padLen == 0 {
+		padLen = blockSize
+	}
+	out := make([]byte, len(data)+padLen)
+	copy(out, data)
+	for i := len(data); i < len(out); i++ {
+		out[i] = byte(padLen)
+	}
+	return out
 }
 
 // DecryptToString decrypts and returns the plaintext as a string.

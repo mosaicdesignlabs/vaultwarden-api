@@ -119,8 +119,98 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 			"code":           item.CardCode,
 		}
 	}
+	if item.SSHPrivateKey != "" || item.SSHPublicKey != "" {
+		result["sshKey"] = fiber.Map{
+			"privateKey":     item.SSHPrivateKey,
+			"publicKey":      item.SSHPublicKey,
+			"keyFingerprint": item.SSHFingerprint,
+		}
+	}
 
 	return c.JSON(result)
+}
+
+// updateItemRequest is the JSON body for POST /item/:name. Only the provided
+// (non-nil) fields are updated; everything else on the item is preserved.
+type updateItemRequest struct {
+	Password *string `json:"password"`
+	Username *string `json:"username"`
+	URI      *string `json:"uri"`
+	Totp     *string `json:"totp"`
+	Notes    *string `json:"notes"`
+	Name     *string `json:"name"`
+}
+
+// UpdateItem handles POST /item/:name — re-encrypts and writes the supplied
+// fields back to the vault. Auth-gated by the same API key as reads.
+func (h *Handler) UpdateItem(c *fiber.Ctx) error {
+	itemName := decodeName(c.Params("name"))
+
+	if itemName == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "item name is required",
+		})
+	}
+	if !validators.IsValidSecretName(itemName) {
+		logger.Warn.Printf("Invalid item name format attempted from IP: %s", c.IP())
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid item name format",
+		})
+	}
+
+	var req updateItemRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid request body",
+		})
+	}
+
+	updates := map[string]string{}
+	if req.Password != nil {
+		updates["password"] = *req.Password
+	}
+	if req.Username != nil {
+		updates["username"] = *req.Username
+	}
+	if req.URI != nil {
+		updates["uri"] = *req.URI
+	}
+	if req.Totp != nil {
+		updates["totp"] = *req.Totp
+	}
+	if req.Notes != nil {
+		updates["notes"] = *req.Notes
+	}
+	if req.Name != nil {
+		updates["name"] = *req.Name
+	}
+
+	if len(updates) == 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "no updatable fields provided",
+		})
+	}
+
+	item, err := h.vaultClient.UpdateItem(itemName, updates)
+	if err != nil {
+		logger.Error.Printf("Failed to update item (requested by IP: %s): %v", c.IP(), err)
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+			"error": "failed to update item",
+		})
+	}
+
+	// Log the change without leaking secret values.
+	changed := make([]string, 0, len(updates))
+	for k := range updates {
+		changed = append(changed, k)
+	}
+	logger.Info.Printf("Vault item updated (%d field(s): %v) by IP %s", len(changed), changed, c.IP())
+
+	return c.JSON(fiber.Map{
+		"name":    item.Name,
+		"type":    item.Type,
+		"updated": changed,
+	})
 }
 
 // ListItems handles GET /items — returns names and types (no secrets).
