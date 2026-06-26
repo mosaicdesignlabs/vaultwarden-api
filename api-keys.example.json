@@ -1,0 +1,18 @@
+{
+  "_comment": "Scoped API keys. Set API_KEYS_FILE to this file's path to enable. When unset, the single API_KEY env var is used as one full-access key (backward compatible). Each key needs a name, a >=32-char token, and scopes. 'collections' is an optional allow-list of org collection NAMES the key may touch (empty = all visible). 'allowPersonal' permits access to personal-vault items (no collection).",
+  "keys": [
+    {
+      "name": "artoo-agent",
+      "key": "REPLACE_WITH_32+_CHAR_RANDOM_TOKEN_aaaaaaaa",
+      "scopes": ["read", "write", "delete"],
+      "collections": ["Artoo"],
+      "allowPersonal": false
+    },
+    {
+      "name": "readonly-ci",
+      "key": "REPLACE_WITH_32+_CHAR_RANDOM_TOKEN_bbbbbbbb",
+      "scopes": ["read"],
+      "collections": ["Engineering"]
+    }
+  ]
+}

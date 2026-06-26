@@ -1,20 +1,23 @@
-// Package auth provides API key authentication middleware
+// Package auth provides scoped API-key authentication middleware.
 package auth
 
 import (
-	"crypto/subtle"
 	"strings"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/Turbootzz/vaultwarden-api/internal/apikeys"
 	"github.com/Turbootzz/vaultwarden-api/pkg/logger"
 )
 
-// Middleware creates an authentication middleware for API key validation
-func Middleware(apiKey string) fiber.Handler {
-	return func(c *fiber.Ctx) error {
-		// Get the Authorization header
-		authHeader := c.Get("Authorization")
+// LocalsKey is the Fiber locals key under which the authenticated *apikeys.Key
+// is stored for downstream handlers.
+const LocalsKey = "apikey"
 
+// Middleware authenticates the request against the key store and stashes the
+// resolved key in c.Locals(LocalsKey) for scope checks in handlers.
+func Middleware(store *apikeys.Store) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		authHeader := c.Get("Authorization")
 		if authHeader == "" {
 			logger.Warn.Println("Missing Authorization header")
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
@@ -22,7 +25,6 @@ func Middleware(apiKey string) fiber.Handler {
 			})
 		}
 
-		// Expected format: "Bearer <API_KEY>"
 		parts := strings.SplitN(authHeader, " ", 2)
 		if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
 			logger.Warn.Println("Invalid Authorization header format")
@@ -31,25 +33,42 @@ func Middleware(apiKey string) fiber.Handler {
 			})
 		}
 
-		providedKey := parts[1]
-
-		// Use constant-time comparison to prevent timing attacks
-		if !secureCompare(providedKey, apiKey) {
+		key, ok := store.Resolve(parts[1])
+		if !ok {
 			logger.Warn.Printf("Invalid API key from IP: %s", c.IP())
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 				"error": "invalid api key",
 			})
 		}
 
-		// Authentication successful
+		c.Locals(LocalsKey, key)
 		return c.Next()
 	}
 }
 
-// secureCompare performs a constant-time comparison of two strings
-// This prevents timing attacks that could be used to guess the API key
-func secureCompare(a, b string) bool {
-	// If lengths differ, still perform comparison to maintain constant time
-	// Use subtle.ConstantTimeCompare which returns 1 if equal, 0 otherwise
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+// KeyFromCtx returns the authenticated key, or nil if none is present.
+func KeyFromCtx(c *fiber.Ctx) *apikeys.Key {
+	if v, ok := c.Locals(LocalsKey).(*apikeys.Key); ok {
+		return v
+	}
+	return nil
+}
+
+// RequireScope returns middleware that rejects requests whose key lacks the
+// given scope.
+func RequireScope(scope string) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		key := KeyFromCtx(c)
+		if key == nil || !key.HasScope(scope) {
+			name := "unknown"
+			if key != nil {
+				name = key.Name
+			}
+			logger.Warn.Printf("Key %q denied (missing scope %q) from IP %s", name, scope, c.IP())
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "insufficient scope: " + scope + " required",
+			})
+		}
+		return c.Next()
+	}
 }

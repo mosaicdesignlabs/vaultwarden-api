@@ -3,8 +3,11 @@ package handlers
 
 import (
 	"net/url"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/Turbootzz/vaultwarden-api/internal/audit"
+	"github.com/Turbootzz/vaultwarden-api/internal/auth"
 	"github.com/Turbootzz/vaultwarden-api/internal/validators"
 	"github.com/Turbootzz/vaultwarden-api/internal/vaultwarden"
 	"github.com/Turbootzz/vaultwarden-api/pkg/logger"
@@ -22,13 +25,53 @@ func decodeName(raw string) string {
 // Handler contains all HTTP handlers.
 type Handler struct {
 	vaultClient *vaultwarden.Client
+	audit       *audit.Logger
 }
 
 // NewHandler creates a new handler instance.
-func NewHandler(vaultClient *vaultwarden.Client) *Handler {
+func NewHandler(vaultClient *vaultwarden.Client, auditLog *audit.Logger) *Handler {
 	return &Handler{
 		vaultClient: vaultClient,
+		audit:       auditLog,
 	}
+}
+
+// keyName returns the authenticated key's name (or "?" if absent).
+func keyName(c *fiber.Ctx) string {
+	if k := auth.KeyFromCtx(c); k != nil {
+		return k.Name
+	}
+	return "?"
+}
+
+// aud from logs an audit event for the current request.
+func (h *Handler) aud(c *fiber.Ctx, action, item, result, detail string) {
+	h.audit.Log(audit.Event{
+		Key:    keyName(c),
+		Action: action,
+		Item:   item,
+		Result: result,
+		IP:     c.IP(),
+		Detail: detail,
+	})
+}
+
+// authorizeItem checks that the calling key is allowed to access the given
+// item based on the item's collections. Returns true if allowed; otherwise it
+// writes a 404 (to avoid leaking item existence across collection boundaries),
+// audits the denial, and returns false.
+func (h *Handler) authorizeItem(c *fiber.Ctx, action string, item vaultwarden.DecryptedItem) bool {
+	key := auth.KeyFromCtx(c)
+	if key == nil {
+		return false
+	}
+	cols := h.vaultClient.CollectionNamesForItem(item)
+	if !key.AllowsItem(cols) {
+		h.aud(c, action, item.Name, audit.ResultDenied, "collection scope")
+		c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item not found"})
+		return false
+	}
+	return true
 }
 
 // HealthCheck handles GET /health.
@@ -57,17 +100,21 @@ func (h *Handler) GetSecret(c *fiber.Ctx) error {
 		})
 	}
 
-	value, err := h.vaultClient.GetSecret(secretName)
+	item, err := h.vaultClient.GetItem(secretName)
 	if err != nil {
-		logger.Error.Printf("Failed to fetch secret (requested by IP: %s)", c.IP())
+		h.aud(c, "get_secret", secretName, audit.ResultError, "not found")
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"error": "secret not found",
 		})
 	}
+	if !h.authorizeItem(c, "get_secret", item) {
+		return nil
+	}
 
+	h.aud(c, "get_secret", item.Name, audit.ResultOK, "")
 	return c.JSON(fiber.Map{
-		"name":  secretName,
-		"value": value,
+		"name":  item.Name,
+		"value": vaultwarden.ExtractSecret(item),
 	})
 }
 
@@ -90,10 +137,15 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 
 	item, err := h.vaultClient.GetItem(itemName)
 	if err != nil {
+		h.aud(c, "get_item", itemName, audit.ResultError, "not found")
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"error": "item not found",
 		})
 	}
+	if !h.authorizeItem(c, "get_item", item) {
+		return nil
+	}
+	h.aud(c, "get_item", item.Name, audit.ResultOK, "")
 
 	result := fiber.Map{
 		"name":     item.Name,
@@ -191,9 +243,20 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 		})
 	}
 
+	// Authorize against the existing item's collections before mutating.
+	existing, err := h.vaultClient.GetItem(itemName)
+	if err != nil {
+		h.aud(c, "update_item", itemName, audit.ResultError, "not found")
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item not found"})
+	}
+	if !h.authorizeItem(c, "update_item", existing) {
+		return nil
+	}
+
 	item, err := h.vaultClient.UpdateItem(itemName, updates)
 	if err != nil {
 		logger.Error.Printf("Failed to update item (requested by IP: %s): %v", c.IP(), err)
+		h.aud(c, "update_item", itemName, audit.ResultError, err.Error())
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
 			"error": "failed to update item",
 		})
@@ -205,6 +268,7 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 		changed = append(changed, k)
 	}
 	logger.Info.Printf("Vault item updated (%d field(s): %v) by IP %s", len(changed), changed, c.IP())
+	h.aud(c, "update_item", item.Name, audit.ResultOK, strings.Join(changed, ","))
 
 	return c.JSON(fiber.Map{
 		"name":    item.Name,
@@ -268,6 +332,20 @@ func (h *Handler) CreateItem(c *fiber.Ctx) error {
 		collectionIDs = []string{colID}
 	}
 
+	// Enforce collection scope on the create target.
+	if key := auth.KeyFromCtx(c); key != nil {
+		var targetCols []string
+		if req.Collection != "" {
+			targetCols = []string{req.Collection}
+		}
+		if !key.AllowsItem(targetCols) {
+			h.aud(c, "create_item", req.Name, audit.ResultDenied, "collection scope")
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+				"error": "key not permitted to create in that collection",
+			})
+		}
+	}
+
 	item, err := h.vaultClient.CreateItem(vaultwarden.CipherSpec{
 		Name:           req.Name,
 		Type:           req.Type,
@@ -282,12 +360,14 @@ func (h *Handler) CreateItem(c *fiber.Ctx) error {
 	})
 	if err != nil {
 		logger.Error.Printf("Failed to create item (requested by IP: %s): %v", c.IP(), err)
+		h.aud(c, "create_item", req.Name, audit.ResultError, err.Error())
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
 			"error": "failed to create item: " + err.Error(),
 		})
 	}
 
 	logger.Info.Printf("Vault item created (%q, type %d) by IP %s", item.Name, item.Type, c.IP())
+	h.aud(c, "create_item", item.Name, audit.ResultOK, req.Collection)
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
 		"name":    item.Name,
 		"type":    item.Type,
@@ -296,7 +376,9 @@ func (h *Handler) CreateItem(c *fiber.Ctx) error {
 	})
 }
 
-// DeleteItem handles DELETE /item/:name — permanently deletes a vault item.
+// DeleteItem handles DELETE /item/:name — deletes a vault item. By default the
+// item is moved to the trash (recoverable); pass ?hard=true to permanently
+// delete it.
 func (h *Handler) DeleteItem(c *fiber.Ctx) error {
 	itemName := decodeName(c.Params("name"))
 
@@ -312,26 +394,101 @@ func (h *Handler) DeleteItem(c *fiber.Ctx) error {
 		})
 	}
 
-	item, err := h.vaultClient.DeleteItem(itemName)
+	hard := c.Query("hard") == "true"
+
+	// Authorize against the item's collections before deleting.
+	existing, err := h.vaultClient.GetItem(itemName)
+	if err != nil {
+		h.aud(c, "delete_item", itemName, audit.ResultError, "not found")
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item not found"})
+	}
+	if !h.authorizeItem(c, "delete_item", existing) {
+		return nil
+	}
+
+	item, err := h.vaultClient.DeleteItem(itemName, !hard)
 	if err != nil {
 		logger.Error.Printf("Failed to delete item (requested by IP: %s): %v", c.IP(), err)
+		h.aud(c, "delete_item", itemName, audit.ResultError, err.Error())
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
 			"error": "failed to delete item: " + err.Error(),
 		})
 	}
 
-	logger.Info.Printf("Vault item deleted (%q) by IP %s", item.Name, c.IP())
+	mode := "soft"
+	if hard {
+		mode = "hard"
+	}
+	logger.Info.Printf("Vault item deleted (%q, %s) by IP %s", item.Name, mode, c.IP())
+	h.aud(c, "delete_item", item.Name, audit.ResultOK, mode)
 	return c.JSON(fiber.Map{
 		"name":    item.Name,
 		"type":    item.Type,
 		"deleted": true,
+		"hard":    hard,
 	})
 }
 
-// ListItems handles GET /items — returns names and types (no secrets).
+// RestoreItem handles POST /item/:name/restore — restores a trashed item.
+func (h *Handler) RestoreItem(c *fiber.Ctx) error {
+	itemName := decodeName(c.Params("name"))
+	if itemName == "" || !validators.IsValidSecretName(itemName) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid item name",
+		})
+	}
+
+	// Authorize against the trashed item's collections.
+	existing, err := h.vaultClient.GetItemAny(itemName)
+	if err != nil {
+		h.aud(c, "restore_item", itemName, audit.ResultError, "not found")
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item not found"})
+	}
+	if !h.authorizeItem(c, "restore_item", existing) {
+		return nil
+	}
+
+	item, err := h.vaultClient.RestoreItem(itemName)
+	if err != nil {
+		h.aud(c, "restore_item", itemName, audit.ResultError, err.Error())
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+			"error": "failed to restore item: " + err.Error(),
+		})
+	}
+
+	h.aud(c, "restore_item", item.Name, audit.ResultOK, "")
+	return c.JSON(fiber.Map{
+		"name":     item.Name,
+		"type":     item.Type,
+		"restored": true,
+	})
+}
+
+// ListItems handles GET /items — returns names and types (no secrets), filtered
+// to the calling key's allowed collections.
 func (h *Handler) ListItems(c *fiber.Ctx) error {
 	items := h.vaultClient.ListItems()
-	return c.JSON(items)
+	return c.JSON(h.filterByScope(c, items))
+}
+
+// filterByScope removes items the calling key may not access (collection scope).
+func (h *Handler) filterByScope(c *fiber.Ctx, items []vaultwarden.ItemSummary) []vaultwarden.ItemSummary {
+	key := auth.KeyFromCtx(c)
+	if key == nil {
+		return nil
+	}
+	// Fast path: a key with no collection restriction and personal access sees all.
+	out := make([]vaultwarden.ItemSummary, 0, len(items))
+	for _, s := range items {
+		item, err := h.vaultClient.GetItem(s.Name)
+		if err != nil {
+			continue
+		}
+		if key.AllowsItem(h.vaultClient.CollectionNamesForItem(item)) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // ListCollections handles GET /collections — returns org collection names + ids.
@@ -349,7 +506,7 @@ func (h *Handler) SearchItems(c *fiber.Ctx) error {
 	}
 
 	items := h.vaultClient.SearchItems(query)
-	return c.JSON(items)
+	return c.JSON(h.filterByScope(c, items))
 }
 
 // RefreshCache handles POST /refresh.

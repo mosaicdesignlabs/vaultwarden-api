@@ -87,6 +87,8 @@ type SyncCipher struct {
 	Card           *SyncCard   `json:"card"`
 	SSHKey         *SyncSSHKey `json:"sshKey"`
 	Fields         []SyncField `json:"fields"`
+	CollectionIDs  []string    `json:"collectionIds"`
+	DeletedDate    *string     `json:"deletedDate"`
 }
 
 // SyncLogin contains encrypted login data.
@@ -463,14 +465,23 @@ type DecryptedItem struct {
 	SSHPrivateKey  string
 	SSHPublicKey   string
 	SSHFingerprint string
+
+	// CollectionIDs are the org collection IDs this cipher belongs to (empty
+	// for personal-vault items). Used for collection-scoped access control.
+	CollectionIDs []string
+
+	// Deleted is true when the item is in the trash (soft-deleted).
+	Deleted bool
 }
 
 // decryptCipher decrypts a single vault cipher into a DecryptedItem.
 func decryptCipher(c SyncCipher, key SymmetricKey) (DecryptedItem, error) {
 	item := DecryptedItem{
-		ID:     c.ID,
-		Type:   c.Type,
-		Fields: make(map[string]string),
+		ID:            c.ID,
+		Type:          c.Type,
+		Fields:        make(map[string]string),
+		CollectionIDs: c.CollectionIDs,
+		Deleted:       c.DeletedDate != nil && *c.DeletedDate != "",
 	}
 
 	var err error
@@ -1075,6 +1086,45 @@ func (ac *APIClient) DeleteCipher(id string) error {
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		respBody, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("delete cipher failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
+// SoftDeleteCipher moves a cipher to the trash (recoverable). Restored via
+// RestoreCipher.
+func (ac *APIClient) SoftDeleteCipher(id string) error {
+	return ac.cipherAction("PUT", "/api/ciphers/"+id+"/delete")
+}
+
+// RestoreCipher restores a soft-deleted (trashed) cipher.
+func (ac *APIClient) RestoreCipher(id string) error {
+	return ac.cipherAction("PUT", "/api/ciphers/"+id+"/restore")
+}
+
+// cipherAction performs a simple authenticated state-change request on a cipher.
+func (ac *APIClient) cipherAction(method, path string) error {
+	if err := ac.EnsureValidToken(); err != nil {
+		return fmt.Errorf("ensure token: %w", err)
+	}
+	ac.mu.RLock()
+	token := ac.accessToken
+	ac.mu.RUnlock()
+
+	req, err := http.NewRequest(method, ac.baseURL+path, nil)
+	if err != nil {
+		return fmt.Errorf("create %s %s request: %w", method, path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s %s request: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s %s failed (HTTP %d): %s", method, path, resp.StatusCode, string(respBody))
 	}
 	return nil
 }

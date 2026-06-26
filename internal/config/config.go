@@ -20,6 +20,8 @@ type Config struct {
 
 	// Security
 	APIKey               string
+	APIKeysFile          string // optional path to scoped-keys JSON; overrides single APIKey
+	AuditLogFile         string // optional path for structured audit log (JSONL)
 	AllowedIPs           []string
 	EnableGitHubIPRanges bool
 
@@ -38,6 +40,8 @@ func Load() (*Config, error) {
 		Port:        getEnv("API_PORT", "8080"),
 		Environment: getEnv("ENVIRONMENT", "development"),
 		APIKey:      os.Getenv("API_KEY"),
+		APIKeysFile: os.Getenv("API_KEYS_FILE"),
+		AuditLogFile: os.Getenv("AUDIT_LOG_FILE"),
 
 		VaultwardenURL:   os.Getenv("VAULTWARDEN_URL"),
 		VaultwardenToken: os.Getenv("VAULTWARDEN_ACCESS_TOKEN"),
@@ -64,12 +68,15 @@ func Load() (*Config, error) {
 		}
 	}
 
-	// Validate required fields
-	if cfg.APIKey == "" {
-		return nil, fmt.Errorf("API_KEY is required")
-	}
-	if len(cfg.APIKey) < 32 {
-		return nil, fmt.Errorf("API_KEY must be at least 32 characters for security (run: openssl rand -base64 32)")
+	// Validate required fields. When a scoped-keys file is configured, the
+	// single API_KEY is optional (the file is the source of truth).
+	if cfg.APIKeysFile == "" {
+		if cfg.APIKey == "" {
+			return nil, fmt.Errorf("API_KEY is required (or set API_KEYS_FILE)")
+		}
+		if len(cfg.APIKey) < 32 {
+			return nil, fmt.Errorf("API_KEY must be at least 32 characters for security (run: openssl rand -base64 32)")
+		}
 	}
 	if cfg.VaultwardenURL == "" {
 		return nil, fmt.Errorf("VAULTWARDEN_URL is required")

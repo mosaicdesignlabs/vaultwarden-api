@@ -15,6 +15,8 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/helmet"
 	"github.com/gofiber/fiber/v2/middleware/limiter"
 	"github.com/gofiber/fiber/v2/middleware/recover"
+	"github.com/Turbootzz/vaultwarden-api/internal/apikeys"
+	"github.com/Turbootzz/vaultwarden-api/internal/audit"
 	"github.com/Turbootzz/vaultwarden-api/internal/auth"
 	"github.com/Turbootzz/vaultwarden-api/internal/config"
 	"github.com/Turbootzz/vaultwarden-api/internal/handlers"
@@ -57,8 +59,22 @@ func main() {
 		logger.Error.Fatalf("Failed to initialize Vaultwarden client: %v", err)
 	}
 
+	// Build the API-key store (scoped keys file, or legacy single key).
+	keyStore, err := apikeys.Load(cfg.APIKeysFile, cfg.APIKey)
+	if err != nil {
+		logger.Error.Fatalf("Failed to load API keys: %v", err)
+	}
+	logger.Info.Printf("Loaded %d API key(s)", keyStore.Count())
+
+	// Audit logger (no-op sink if AUDIT_LOG_FILE is unset).
+	auditLog, err := audit.New(cfg.AuditLogFile)
+	if err != nil {
+		logger.Error.Fatalf("Failed to open audit log: %v", err)
+	}
+	defer auditLog.Close()
+
 	// Initialize handlers.
-	h := handlers.NewHandler(vaultClient)
+	h := handlers.NewHandler(vaultClient, auditLog)
 
 	// Initialize IP whitelist.
 	ipWhitelist, err := ipwhitelist.New(cfg.AllowedIPs, cfg.EnableGitHubIPRanges)
@@ -112,17 +128,22 @@ func main() {
 			})
 		},
 	}))
-	api.Use(auth.Middleware(cfg.APIKey))
+	api.Use(auth.Middleware(keyStore))
 
-	api.Get("/secret/:name", h.GetSecret)
-	api.Get("/item/:name", h.GetItem)
-	api.Post("/item/:name", h.UpdateItem)
-	api.Delete("/item/:name", h.DeleteItem)
-	api.Post("/items", h.CreateItem)
-	api.Get("/items", h.ListItems)
-	api.Get("/collections", h.ListCollections)
-	api.Get("/search", h.SearchItems)
-	api.Post("/refresh", h.RefreshCache)
+	read := auth.RequireScope(apikeys.ScopeRead)
+	write := auth.RequireScope(apikeys.ScopeWrite)
+	del := auth.RequireScope(apikeys.ScopeDelete)
+
+	api.Get("/secret/:name", read, h.GetSecret)
+	api.Get("/item/:name", read, h.GetItem)
+	api.Post("/item/:name", write, h.UpdateItem)
+	api.Post("/item/:name/restore", write, h.RestoreItem)
+	api.Delete("/item/:name", del, h.DeleteItem)
+	api.Post("/items", write, h.CreateItem)
+	api.Get("/items", read, h.ListItems)
+	api.Get("/collections", read, h.ListCollections)
+	api.Get("/search", read, h.SearchItems)
+	api.Post("/refresh", read, h.RefreshCache)
 
 	// Graceful shutdown.
 	go func() {

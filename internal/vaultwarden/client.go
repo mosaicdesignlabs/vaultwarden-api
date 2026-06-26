@@ -64,13 +64,16 @@ func (c *Client) GetSecret(name string) (string, error) {
 
 	key := strings.ToLower(name)
 
-	// Exact match.
-	if item, ok := c.items[key]; ok {
+	// Exact match (skip trashed items).
+	if item, ok := c.items[key]; ok && !item.Deleted {
 		return extractSecret(item), nil
 	}
 
 	// Partial match (search).
 	for _, item := range c.items {
+		if item.Deleted {
+			continue
+		}
 		if strings.Contains(strings.ToLower(item.Name), key) {
 			logger.Debug.Printf("Partial match found for secret lookup")
 			return extractSecret(item), nil
@@ -87,16 +90,33 @@ func (c *Client) GetItem(name string) (DecryptedItem, error) {
 		return DecryptedItem{}, fmt.Errorf("item name cannot be empty")
 	}
 
+	return c.getItem(name, false)
+}
+
+// GetItemAny is like GetItem but also returns trashed (soft-deleted) items.
+// Used for restore.
+func (c *Client) GetItemAny(name string) (DecryptedItem, error) {
+	return c.getItem(name, true)
+}
+
+func (c *Client) getItem(name string, includeDeleted bool) (DecryptedItem, error) {
+	if name == "" {
+		return DecryptedItem{}, fmt.Errorf("item name cannot be empty")
+	}
+
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	key := strings.ToLower(name)
 
-	if item, ok := c.items[key]; ok {
+	if item, ok := c.items[key]; ok && (includeDeleted || !item.Deleted) {
 		return item, nil
 	}
 
 	for _, item := range c.items {
+		if !includeDeleted && item.Deleted {
+			continue
+		}
 		if strings.Contains(strings.ToLower(item.Name), key) {
 			return item, nil
 		}
@@ -119,6 +139,9 @@ func (c *Client) ListItems() []ItemSummary {
 
 	result := make([]ItemSummary, 0, len(c.items))
 	for _, item := range c.items {
+		if item.Deleted {
+			continue
+		}
 		result = append(result, ItemSummary{
 			Name: item.Name,
 			Type: item.Type,
@@ -136,6 +159,9 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 	q := strings.ToLower(query)
 	var results []ItemSummary
 	for _, item := range c.items {
+		if item.Deleted {
+			continue
+		}
 		if strings.Contains(strings.ToLower(item.Name), q) {
 			results = append(results, ItemSummary{
 				Name: item.Name,
@@ -198,6 +224,25 @@ func (c *Client) Collections() []CollectionInfo {
 	return c.api.Collections()
 }
 
+// CollectionNamesForItem maps an item's collection IDs to their names. Returns
+// an empty slice for personal-vault items (no collections).
+func (c *Client) CollectionNamesForItem(item DecryptedItem) []string {
+	if len(item.CollectionIDs) == 0 {
+		return nil
+	}
+	byID := make(map[string]string)
+	for _, col := range c.api.Collections() {
+		byID[col.ID] = col.Name
+	}
+	names := make([]string, 0, len(item.CollectionIDs))
+	for _, id := range item.CollectionIDs {
+		if name, ok := byID[id]; ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // CreateItem creates a new vault item, then re-syncs so the cache reflects it.
 // Returns the newly created item. Fails if an item with the same name already
 // exists (names are expected to be unique).
@@ -217,15 +262,21 @@ func (c *Client) CreateItem(spec CipherSpec) (DecryptedItem, error) {
 	return c.GetItem(spec.Name)
 }
 
-// DeleteItem permanently deletes a vault item (looked up by exact or partial
-// name), then re-syncs the cache.
-func (c *Client) DeleteItem(name string) (DecryptedItem, error) {
+// DeleteItem deletes a vault item (looked up by exact or partial name), then
+// re-syncs the cache. When soft is true the item is moved to the trash
+// (recoverable via RestoreItem); otherwise it is permanently deleted.
+func (c *Client) DeleteItem(name string, soft bool) (DecryptedItem, error) {
 	item, err := c.GetItem(name)
 	if err != nil {
 		return DecryptedItem{}, err
 	}
 
-	if err := c.api.DeleteCipher(item.ID); err != nil {
+	if soft {
+		err = c.api.SoftDeleteCipher(item.ID)
+	} else {
+		err = c.api.DeleteCipher(item.ID)
+	}
+	if err != nil {
 		return DecryptedItem{}, err
 	}
 
@@ -234,6 +285,27 @@ func (c *Client) DeleteItem(name string) (DecryptedItem, error) {
 	}
 
 	return item, nil
+}
+
+// RestoreItem restores a soft-deleted (trashed) item by name, then re-syncs.
+func (c *Client) RestoreItem(name string) (DecryptedItem, error) {
+	item, err := c.GetItemAny(name)
+	if err != nil {
+		return DecryptedItem{}, err
+	}
+	if !item.Deleted {
+		return DecryptedItem{}, fmt.Errorf("item is not deleted: %s", name)
+	}
+
+	if err := c.api.RestoreCipher(item.ID); err != nil {
+		return DecryptedItem{}, err
+	}
+
+	if err := c.syncVault(); err != nil {
+		logger.Warn.Printf("post-restore vault sync failed: %v", err)
+	}
+
+	return c.GetItem(name)
 }
 
 // ClearCache triggers a fresh vault sync.
@@ -290,6 +362,12 @@ func (c *Client) backgroundSync() {
 			return
 		}
 	}
+}
+
+// ExtractSecret returns the most relevant secret value from a decrypted item
+// (exported wrapper around extractSecret).
+func ExtractSecret(item DecryptedItem) string {
+	return extractSecret(item)
 }
 
 // extractSecret extracts the most relevant secret value from a decrypted item.
