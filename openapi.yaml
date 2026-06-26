@@ -1,0 +1,198 @@
+openapi: 3.1.0
+info:
+  title: Vaultwarden Agent API
+  version: 0.2.0
+  description: >
+    A small, pure-Go REST sidecar that turns a self-hosted Vaultwarden vault into
+    a first-class secrets surface for AI agents and automation: read, search,
+    create, rotate, and manage secrets with scoped API keys, collection-level
+    access control, recoverable deletes, server-side TOTP, and a full audit log.
+servers:
+  - url: http://localhost:8080
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      summary: Health check (no auth)
+      security: []
+      responses:
+        "200": { description: OK }
+  /secret/{name}:
+    get:
+      summary: Get the primary secret value for an item
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      responses:
+        "200":
+          description: Secret value
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { name: { type: string }, value: { type: string } }
+        "404": { description: Not found / out of scope }
+  /item/{name}:
+    get:
+      summary: Get a full item (login fields, notes, custom fields, card, sshKey)
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      responses:
+        "200": { description: Item }
+        "404": { description: Not found / out of scope }
+    post:
+      summary: Update fields of an existing item
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password: { type: string }
+                username: { type: string }
+                uri: { type: string }
+                totp: { type: string }
+                notes: { type: string }
+                name: { type: string, description: rename }
+      responses:
+        "200": { description: Updated }
+    delete:
+      summary: Delete an item (trash by default; ?hard=true permanent)
+      parameters:
+        - $ref: "#/components/parameters/Name"
+        - { name: hard, in: query, schema: { type: boolean }, description: permanently delete }
+      responses:
+        "200": { description: Deleted }
+  /item/{name}/restore:
+    post:
+      summary: Restore a soft-deleted (trashed) item
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      responses:
+        "200": { description: Restored }
+  /item/{name}/collections:
+    post:
+      summary: Assign/move an org item to the named collections
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [collections]
+              properties:
+                collections: { type: array, items: { type: string } }
+      responses:
+        "200": { description: Collections set }
+  /totp/{name}:
+    get:
+      summary: Current TOTP code for an item with a TOTP seed
+      parameters: [{ $ref: "#/components/parameters/Name" }]
+      responses:
+        "200":
+          description: Code
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  code: { type: string }
+                  seconds_remaining: { type: integer }
+  /items:
+    get:
+      summary: List item names + types visible to this key (no secrets)
+      responses:
+        "200": { description: List }
+    post:
+      summary: Create a new item
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                type: { type: integer, description: "1 login (default), 2 note, 3 card, 4 identity" }
+                username: { type: string }
+                password: { type: string }
+                uri: { type: string }
+                totp: { type: string }
+                notes: { type: string }
+                fields: { type: object, additionalProperties: { type: string } }
+                collection: { type: string, description: target collection name }
+                organizationId: { type: string }
+                collectionIds: { type: array, items: { type: string } }
+      responses:
+        "201": { description: Created }
+  /generate:
+    post:
+      summary: Generate a password or passphrase (does not touch the vault)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [passphrase, random] }
+                words: { type: integer }
+                separator: { type: string }
+                digits: { type: integer }
+                length: { type: integer }
+                upper: { type: boolean }
+                lower: { type: boolean }
+                symbols: { type: boolean }
+                capitalize: { type: boolean }
+      responses:
+        "200":
+          description: Generated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { password: { type: string } }
+  /collections:
+    get:
+      summary: List org collections (name + ids) visible to this key
+      responses:
+        "200": { description: Collections }
+  /search:
+    get:
+      summary: Ranked search by name and/or URI/domain
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: free-text name query }
+        - { name: uri, in: query, schema: { type: string }, description: website domain or URL }
+      responses:
+        "200":
+          description: Ranked candidates
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    type: { type: integer }
+                    id: { type: string }
+                    score: { type: integer }
+                    reason: { type: string }
+  /refresh:
+    post:
+      summary: Force a vault re-sync
+      responses:
+        "200": { description: OK }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: An API key (single API_KEY, or one of the keys in API_KEYS_FILE).
+  parameters:
+    Name:
+      name: name
+      in: path
+      required: true
+      schema: { type: string }
+      description: Item name (exact, case-insensitive; partial match fallback)

@@ -97,11 +97,62 @@ You can also use **custom fields** or **notes** — the API returns the most rel
 
 ## API Endpoints
 
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| `GET` | `/health` | No | Health check |
-| `GET` | `/secret/:name` | API Key | Fetch a secret by name |
-| `POST` | `/refresh` | API Key | Force vault re-sync |
+| Method | Path | Scope | Description |
+|--------|------|-------|-------------|
+| `GET` | `/health` | — | Health check |
+| `GET` | `/secret/:name` | read | Fetch the primary secret value by name |
+| `GET` | `/item/:name` | read | Full item: login fields, notes, custom fields, card, sshKey |
+| `GET` | `/totp/:name` | read | Current TOTP code + seconds remaining |
+| `GET` | `/items` | read | List item names + types (no secrets) |
+| `GET` | `/collections` | read | List org collections (name + ids) |
+| `GET` | `/search?q=&uri=` | read | Ranked search by name and/or URI/domain |
+| `POST` | `/generate` | read | Generate a password/passphrase |
+| `POST` | `/items` | write | Create a new item |
+| `POST` | `/item/:name` | write | Update fields of an existing item |
+| `POST` | `/item/:name/restore` | write | Restore a trashed item |
+| `POST` | `/item/:name/collections` | write | Assign/move item to collections |
+| `DELETE` | `/item/:name[?hard=true]` | delete | Soft-delete (trash) or permanently delete |
+| `POST` | `/refresh` | read | Force vault re-sync |
+
+See [`openapi.yaml`](openapi.yaml) for the full schema.
+
+## AI Agent API
+
+This service is designed to be a **first-class secrets surface for AI agents** —
+the equivalent for agents of what the Bitwarden apps are for humans. Agents can
+read, search, create, rotate, and manage secrets safely:
+
+- **Scoped API keys** — set `API_KEYS_FILE` to a JSON file (see
+  [`api-keys.example.json`](api-keys.example.json)) defining multiple keys, each
+  with `scopes` (`read`/`write`/`delete`), an optional `collections` allow-list,
+  and `allowPersonal`. Give each agent a least-privilege key. When `API_KEYS_FILE`
+  is unset, the single `API_KEY` acts as one full-access key (backward compatible).
+- **Audit log** — every access is recorded (key name, action, item, result,
+  source IP — never secret values) to stdout and, if `AUDIT_LOG_FILE` is set, a
+  JSONL file.
+- **Recoverable deletes** — items are trashed by default and restorable; pass
+  `?hard=true` to permanently delete.
+- **Server-side TOTP** — `GET /totp/:name` returns the current 2FA code, so an
+  agent never needs the raw seed or a TOTP library.
+- **Password generator** — `POST /generate` produces passphrases or random
+  strings; `POST /items` with `generate` semantics in clients bakes in policy.
+- **Smart search** — `GET /search?uri=example.com` finds the credential for a
+  site by domain, returning ranked candidates.
+
+### MCP server
+
+`cmd/mcp` is a zero-dependency [Model Context Protocol](https://modelcontextprotocol.io)
+stdio server that exposes the vault to MCP-capable agents (Cursor, Claude
+Desktop, etc.) as typed tools, governed by the same scoped API key. Build it:
+
+```bash
+make build-mcp   # produces ./bin/vaultwarden-api-mcp
+```
+
+Then register it with your agent, providing `VAULTWARDEN_API_URL` and
+`VAULTWARDEN_API_KEY` in its environment. Tools: `vault_search`,
+`vault_get_secret`, `vault_get_login`, `vault_totp`, `vault_generate`,
+`vault_create`, `vault_list`, `vault_collections`.
 
 ## Configuration
 
@@ -110,7 +161,9 @@ You can also use **custom fields** or **notes** — the API returns the most rel
 | `VAULTWARDEN_URL` | **Yes** | — | Your Vaultwarden instance URL |
 | `VAULTWARDEN_EMAIL` | **Yes** | — | Your Vaultwarden email |
 | `VAULTWARDEN_PASSWORD` | **Yes** | — | Your master password |
-| `API_KEY` | **Yes** | — | API key for this service (min 32 chars) |
+| `API_KEY` | Yes* | — | API key for this service (min 32 chars). *Required unless `API_KEYS_FILE` is set. |
+| `API_KEYS_FILE` | No | — | Path to a JSON file of scoped keys (see `api-keys.example.json`). Overrides `API_KEY`. |
+| `AUDIT_LOG_FILE` | No | — | Path to append a JSONL audit log (always also logged to stdout). |
 | `VAULTWARDEN_CLIENT_ID` | No | — | API key client ID (bypasses 2FA — see below) |
 | `VAULTWARDEN_CLIENT_SECRET` | No | — | API key client secret (bypasses 2FA — see below) |
 | `ALLOWED_IPS` | No | (all) | Comma-separated IPs/CIDRs to whitelist |
