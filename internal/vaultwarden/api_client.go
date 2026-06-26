@@ -35,8 +35,24 @@ type TokenResponse struct {
 
 // SyncResponse contains the full vault sync data.
 type SyncResponse struct {
-	Profile SyncProfile  `json:"profile"`
-	Ciphers []SyncCipher `json:"ciphers"`
+	Profile     SyncProfile      `json:"profile"`
+	Ciphers     []SyncCipher     `json:"ciphers"`
+	Collections []SyncCollection `json:"collections"`
+}
+
+// SyncCollection represents an organization collection from the sync response.
+// The collection name is encrypted with the owning organization's key.
+type SyncCollection struct {
+	ID             string `json:"id"`
+	OrganizationID string `json:"organizationId"`
+	Name           string `json:"name"`
+}
+
+// CollectionInfo is a decrypted, non-secret view of an org collection.
+type CollectionInfo struct {
+	ID             string `json:"id"`
+	OrganizationID string `json:"organizationId"`
+	Name           string `json:"name"`
 }
 
 // SyncProfile contains user profile info.
@@ -133,6 +149,7 @@ type APIClient struct {
 	tokenExpiry  time.Time
 	symKey       SymmetricKey
 	orgKeys      map[string]SymmetricKey // keyed by organization ID
+	collections  []CollectionInfo        // decrypted collection names/ids
 }
 
 // NewAPIClient creates a new Vaultwarden API client.
@@ -360,9 +377,30 @@ func (ac *APIClient) Sync() ([]DecryptedItem, error) {
 		}
 	}
 
-	// Cache org keys so writes (UpdateCipherFields) can resolve them later.
+	// Decrypt collection names (encrypted with the owning org key) so callers
+	// can target a collection by name when creating items.
+	collections := make([]CollectionInfo, 0, len(syncResp.Collections))
+	for _, col := range syncResp.Collections {
+		name := col.Name
+		if col.OrganizationID != "" {
+			if orgKey, ok := orgKeys[col.OrganizationID]; ok {
+				if dec, err := DecryptStr(col.Name, orgKey); err == nil && dec != "" {
+					name = dec
+				}
+			}
+		}
+		collections = append(collections, CollectionInfo{
+			ID:             col.ID,
+			OrganizationID: col.OrganizationID,
+			Name:           name,
+		})
+	}
+
+	// Cache org keys + collections so writes (UpdateCipherFields, CreateCipher)
+	// can resolve them later.
 	ac.mu.Lock()
 	ac.orgKeys = orgKeys
+	ac.collections = collections
 	ac.mu.Unlock()
 
 	// Decrypt all ciphers.
@@ -828,6 +866,217 @@ func (ac *APIClient) UpdateCipherFields(id string, updates map[string]string) er
 	}
 
 	return ac.putCipher(id, body)
+}
+
+// Collections returns the cached, decrypted org collections (name + ids).
+func (ac *APIClient) Collections() []CollectionInfo {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	out := make([]CollectionInfo, len(ac.collections))
+	copy(out, ac.collections)
+	return out
+}
+
+// CipherSpec describes a new vault item to create. Only Name and Type are
+// required; all other fields are optional. For organization items, set
+// OrganizationID and CollectionIDs (the cipher is created via the org create
+// endpoint); otherwise the item is created in the service account's personal
+// vault.
+type CipherSpec struct {
+	Name           string
+	Type           int // Bitwarden cipher type; defaults to Login (1)
+	Username       string
+	Password       string
+	URI            string
+	Totp           string
+	Notes          string
+	Fields         map[string]string
+	OrganizationID string
+	CollectionIDs  []string
+}
+
+// CreateCipher encrypts and creates a new vault item, returning the new
+// cipher's ID. Org items (OrganizationID set) are encrypted with the org key
+// and posted to /api/ciphers/create with their collection assignments;
+// personal items are encrypted with the user key and posted to /api/ciphers.
+func (ac *APIClient) CreateCipher(spec CipherSpec) (string, error) {
+	if spec.Name == "" {
+		return "", fmt.Errorf("cipher name is required")
+	}
+	if err := ac.EnsureValidToken(); err != nil {
+		return "", fmt.Errorf("ensure token: %w", err)
+	}
+
+	cipherType := spec.Type
+	if cipherType == 0 {
+		cipherType = CipherTypeLogin
+	}
+
+	// Resolve the encryption key: org key for org items, else the user key.
+	// New ciphers are created without a per-cipher key (key: null), so fields
+	// are encrypted directly with the resolved org/user key.
+	key, err := ac.keyForCipher(spec.OrganizationID, "")
+	if err != nil {
+		return "", fmt.Errorf("resolve cipher key: %w", err)
+	}
+	enc := func(plain string) (string, error) { return EncryptStr(plain, key) }
+
+	encName, err := enc(spec.Name)
+	if err != nil {
+		return "", fmt.Errorf("encrypt name: %w", err)
+	}
+
+	cipher := map[string]interface{}{
+		"type":     cipherType,
+		"name":     encName,
+		"favorite": false,
+	}
+	if spec.OrganizationID != "" {
+		cipher["organizationId"] = spec.OrganizationID
+	}
+	if spec.Notes != "" {
+		e, err := enc(spec.Notes)
+		if err != nil {
+			return "", fmt.Errorf("encrypt notes: %w", err)
+		}
+		cipher["notes"] = e
+	}
+	if len(spec.Fields) > 0 {
+		fields := make([]map[string]interface{}, 0, len(spec.Fields))
+		for name, value := range spec.Fields {
+			encFieldName, err := enc(name)
+			if err != nil {
+				return "", fmt.Errorf("encrypt field name: %w", err)
+			}
+			encFieldValue, err := enc(value)
+			if err != nil {
+				return "", fmt.Errorf("encrypt field value: %w", err)
+			}
+			fields = append(fields, map[string]interface{}{
+				"type":  1, // hidden field
+				"name":  encFieldName,
+				"value": encFieldValue,
+			})
+		}
+		cipher["fields"] = fields
+	}
+
+	if cipherType == CipherTypeLogin {
+		login := map[string]interface{}{}
+		if spec.Username != "" {
+			if e, err := enc(spec.Username); err == nil {
+				login["username"] = e
+			} else {
+				return "", fmt.Errorf("encrypt username: %w", err)
+			}
+		}
+		if spec.Password != "" {
+			if e, err := enc(spec.Password); err == nil {
+				login["password"] = e
+			} else {
+				return "", fmt.Errorf("encrypt password: %w", err)
+			}
+		}
+		if spec.Totp != "" {
+			if e, err := enc(spec.Totp); err == nil {
+				login["totp"] = e
+			} else {
+				return "", fmt.Errorf("encrypt totp: %w", err)
+			}
+		}
+		if spec.URI != "" {
+			if e, err := enc(spec.URI); err == nil {
+				login["uris"] = []interface{}{map[string]interface{}{"uri": e, "match": nil}}
+			} else {
+				return "", fmt.Errorf("encrypt uri: %w", err)
+			}
+		}
+		cipher["login"] = login
+	}
+
+	var body map[string]interface{}
+	var path string
+	if spec.OrganizationID != "" {
+		path = "/api/ciphers/create"
+		body = map[string]interface{}{
+			"cipher":        cipher,
+			"collectionIds": spec.CollectionIDs,
+		}
+	} else {
+		path = "/api/ciphers"
+		body = cipher
+	}
+
+	return ac.postCipher(path, body)
+}
+
+// postCipher POSTs a cipher create request and returns the new cipher's ID.
+func (ac *APIClient) postCipher(path string, body map[string]interface{}) (string, error) {
+	ac.mu.RLock()
+	token := ac.accessToken
+	ac.mu.RUnlock()
+
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return "", fmt.Errorf("marshal cipher: %w", err)
+	}
+
+	req, err := http.NewRequest("POST", ac.baseURL+path, bytes.NewReader(buf))
+	if err != nil {
+		return "", fmt.Errorf("create post cipher request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("post cipher request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("create cipher failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+
+	var created map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return "", fmt.Errorf("decode created cipher: %w", err)
+	}
+	return asString(created["id"]), nil
+}
+
+// DeleteCipher permanently deletes a cipher by ID.
+func (ac *APIClient) DeleteCipher(id string) error {
+	if id == "" {
+		return fmt.Errorf("cipher id is required")
+	}
+	if err := ac.EnsureValidToken(); err != nil {
+		return fmt.Errorf("ensure token: %w", err)
+	}
+
+	ac.mu.RLock()
+	token := ac.accessToken
+	ac.mu.RUnlock()
+
+	req, err := http.NewRequest("DELETE", ac.baseURL+"/api/ciphers/"+id, nil)
+	if err != nil {
+		return fmt.Errorf("create delete cipher request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("delete cipher request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Vaultwarden returns 200 on success; some versions return 204.
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("delete cipher failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+	return nil
 }
 
 func asString(v interface{}) string {

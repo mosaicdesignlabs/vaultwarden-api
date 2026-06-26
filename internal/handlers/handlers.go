@@ -213,10 +213,130 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 	})
 }
 
+// createItemRequest is the JSON body for POST /items. Name is required; all
+// other fields are optional. A target org collection may be named via
+// "collection" (resolved by name) or supplied explicitly via "organizationId"
+// + "collectionIds". With none of these, the item lands in the service
+// account's personal vault.
+type createItemRequest struct {
+	Name           string            `json:"name"`
+	Type           int               `json:"type"`
+	Username       string            `json:"username"`
+	Password       string            `json:"password"`
+	URI            string            `json:"uri"`
+	Totp           string            `json:"totp"`
+	Notes          string            `json:"notes"`
+	Fields         map[string]string `json:"fields"`
+	Collection     string            `json:"collection"`
+	OrganizationID string            `json:"organizationId"`
+	CollectionIDs  []string          `json:"collectionIds"`
+}
+
+// CreateItem handles POST /items — encrypts and creates a new vault item.
+func (h *Handler) CreateItem(c *fiber.Ctx) error {
+	var req createItemRequest
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid request body",
+		})
+	}
+
+	if req.Name == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "item name is required",
+		})
+	}
+	if !validators.IsValidSecretName(req.Name) {
+		logger.Warn.Printf("Invalid item name format attempted from IP: %s", c.IP())
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid item name format",
+		})
+	}
+
+	orgID := req.OrganizationID
+	collectionIDs := req.CollectionIDs
+
+	// Resolve a named collection to org + collection IDs.
+	if req.Collection != "" {
+		resolvedOrg, colID, err := h.vaultClient.ResolveCollection(req.Collection)
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"error": err.Error(),
+			})
+		}
+		orgID = resolvedOrg
+		collectionIDs = []string{colID}
+	}
+
+	item, err := h.vaultClient.CreateItem(vaultwarden.CipherSpec{
+		Name:           req.Name,
+		Type:           req.Type,
+		Username:       req.Username,
+		Password:       req.Password,
+		URI:            req.URI,
+		Totp:           req.Totp,
+		Notes:          req.Notes,
+		Fields:         req.Fields,
+		OrganizationID: orgID,
+		CollectionIDs:  collectionIDs,
+	})
+	if err != nil {
+		logger.Error.Printf("Failed to create item (requested by IP: %s): %v", c.IP(), err)
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+			"error": "failed to create item: " + err.Error(),
+		})
+	}
+
+	logger.Info.Printf("Vault item created (%q, type %d) by IP %s", item.Name, item.Type, c.IP())
+	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
+		"name":    item.Name,
+		"type":    item.Type,
+		"id":      item.ID,
+		"created": true,
+	})
+}
+
+// DeleteItem handles DELETE /item/:name — permanently deletes a vault item.
+func (h *Handler) DeleteItem(c *fiber.Ctx) error {
+	itemName := decodeName(c.Params("name"))
+
+	if itemName == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "item name is required",
+		})
+	}
+	if !validators.IsValidSecretName(itemName) {
+		logger.Warn.Printf("Invalid item name format attempted from IP: %s", c.IP())
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid item name format",
+		})
+	}
+
+	item, err := h.vaultClient.DeleteItem(itemName)
+	if err != nil {
+		logger.Error.Printf("Failed to delete item (requested by IP: %s): %v", c.IP(), err)
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+			"error": "failed to delete item: " + err.Error(),
+		})
+	}
+
+	logger.Info.Printf("Vault item deleted (%q) by IP %s", item.Name, c.IP())
+	return c.JSON(fiber.Map{
+		"name":    item.Name,
+		"type":    item.Type,
+		"deleted": true,
+	})
+}
+
 // ListItems handles GET /items — returns names and types (no secrets).
 func (h *Handler) ListItems(c *fiber.Ctx) error {
 	items := h.vaultClient.ListItems()
 	return c.JSON(items)
+}
+
+// ListCollections handles GET /collections — returns org collection names + ids.
+func (h *Handler) ListCollections(c *fiber.Ctx) error {
+	return c.JSON(h.vaultClient.Collections())
 }
 
 // SearchItems handles GET /search?q=keyword — returns matching items by keyword (no secrets).

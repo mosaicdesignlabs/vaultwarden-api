@@ -93,7 +93,7 @@ func main() {
 
 	app.Use(cors.New(cors.Config{
 		AllowOrigins:     cfg.CORSAllowedOrigins,
-		AllowMethods:     "GET,POST",
+		AllowMethods:     "GET,POST,DELETE",
 		AllowHeaders:     "Authorization,Content-Type",
 		AllowCredentials: false,
 	}))
@@ -117,7 +117,10 @@ func main() {
 	api.Get("/secret/:name", h.GetSecret)
 	api.Get("/item/:name", h.GetItem)
 	api.Post("/item/:name", h.UpdateItem)
+	api.Delete("/item/:name", h.DeleteItem)
+	api.Post("/items", h.CreateItem)
 	api.Get("/items", h.ListItems)
+	api.Get("/collections", h.ListCollections)
 	api.Get("/search", h.SearchItems)
 	api.Post("/refresh", h.RefreshCache)
 

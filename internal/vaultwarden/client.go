@@ -167,6 +167,75 @@ func (c *Client) UpdateItem(name string, updates map[string]string) (DecryptedIt
 	return c.GetItem(name)
 }
 
+// itemExists reports whether an item with the given name already exists
+// (exact, case-insensitive match).
+func (c *Client) itemExists(name string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.items[strings.ToLower(name)]
+	return ok
+}
+
+// ResolveCollection finds an org collection by name (exact, case-insensitive),
+// returning its organization ID and collection ID. Returns an error listing
+// the available collections if no match is found.
+func (c *Client) ResolveCollection(name string) (orgID, colID string, err error) {
+	cols := c.api.Collections()
+	for _, col := range cols {
+		if strings.EqualFold(col.Name, name) {
+			return col.OrganizationID, col.ID, nil
+		}
+	}
+	available := make([]string, 0, len(cols))
+	for _, col := range cols {
+		available = append(available, col.Name)
+	}
+	return "", "", fmt.Errorf("collection not found: %q (available: %s)", name, strings.Join(available, ", "))
+}
+
+// Collections returns the cached org collections (name + ids, no secrets).
+func (c *Client) Collections() []CollectionInfo {
+	return c.api.Collections()
+}
+
+// CreateItem creates a new vault item, then re-syncs so the cache reflects it.
+// Returns the newly created item. Fails if an item with the same name already
+// exists (names are expected to be unique).
+func (c *Client) CreateItem(spec CipherSpec) (DecryptedItem, error) {
+	if c.itemExists(spec.Name) {
+		return DecryptedItem{}, fmt.Errorf("item already exists: %s", spec.Name)
+	}
+
+	if _, err := c.api.CreateCipher(spec); err != nil {
+		return DecryptedItem{}, err
+	}
+
+	if err := c.syncVault(); err != nil {
+		logger.Warn.Printf("post-create vault sync failed: %v", err)
+	}
+
+	return c.GetItem(spec.Name)
+}
+
+// DeleteItem permanently deletes a vault item (looked up by exact or partial
+// name), then re-syncs the cache.
+func (c *Client) DeleteItem(name string) (DecryptedItem, error) {
+	item, err := c.GetItem(name)
+	if err != nil {
+		return DecryptedItem{}, err
+	}
+
+	if err := c.api.DeleteCipher(item.ID); err != nil {
+		return DecryptedItem{}, err
+	}
+
+	if err := c.syncVault(); err != nil {
+		logger.Warn.Printf("post-delete vault sync failed: %v", err)
+	}
+
+	return item, nil
+}
+
 // ClearCache triggers a fresh vault sync.
 func (c *Client) ClearCache() {
 	if err := c.syncVault(); err != nil {
