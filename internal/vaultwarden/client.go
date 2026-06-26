@@ -4,6 +4,8 @@ package vaultwarden
 
 import (
 	"fmt"
+	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -173,6 +175,103 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 	return results
 }
 
+// ScoredItem is a search result with a relevance score and match reason.
+type ScoredItem struct {
+	Name   string `json:"name"`
+	Type   int    `json:"type"`
+	ID     string `json:"id"`
+	Score  int    `json:"score"`
+	Reason string `json:"reason"`
+}
+
+// SearchRanked returns ranked candidate items for a free-text query and/or a
+// target URI/domain. Scoring (highest wins): exact name 100, name prefix 80,
+// name substring 60; URI host exact 75, URI host suffix 55, URI substring 40.
+// Results are sorted by score descending then name. Trashed items are skipped.
+func (c *Client) SearchRanked(query, uri string) []ScoredItem {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	host := hostFromURI(uri)
+
+	var results []ScoredItem
+	for _, item := range c.items {
+		if item.Deleted {
+			continue
+		}
+		name := strings.ToLower(item.Name)
+		score := 0
+		reason := ""
+
+		if q != "" {
+			switch {
+			case name == q:
+				score, reason = 100, "name exact"
+			case strings.HasPrefix(name, q):
+				score, reason = 80, "name prefix"
+			case strings.Contains(name, q):
+				score, reason = 60, "name contains"
+			}
+		}
+
+		if host != "" && item.URI != "" {
+			ih := hostFromURI(item.URI)
+			uScore, uReason := 0, ""
+			switch {
+			case ih == host:
+				uScore, uReason = 75, "uri host"
+			case ih != "" && (strings.HasSuffix(ih, "."+host) || strings.HasSuffix(host, "."+ih)):
+				uScore, uReason = 55, "uri host suffix"
+			case strings.Contains(strings.ToLower(item.URI), host):
+				uScore, uReason = 40, "uri contains"
+			}
+			if uScore > score {
+				score, reason = uScore, uReason
+			}
+		}
+
+		// With neither query nor uri, return everything (score 0).
+		if q == "" && host == "" {
+			score, reason = 1, "all"
+		}
+
+		if score > 0 {
+			results = append(results, ScoredItem{
+				Name: item.Name, Type: item.Type, ID: item.ID, Score: score, Reason: reason,
+			})
+		}
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score != results[j].Score {
+			return results[i].Score > results[j].Score
+		}
+		return results[i].Name < results[j].Name
+	})
+	return results
+}
+
+// hostFromURI extracts a lowercase host from a URI or bare domain string.
+func hostFromURI(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := u.Host
+	if i := strings.IndexByte(host, ':'); i >= 0 {
+		host = host[:i]
+	}
+	return strings.TrimPrefix(host, "www.")
+}
+
 // UpdateItem re-encrypts and writes the given fields of an existing item
 // (looked up by exact or partial name), then re-syncs so the cache reflects
 // the change. Returns the refreshed item.
@@ -305,6 +404,36 @@ func (c *Client) RestoreItem(name string) (DecryptedItem, error) {
 		logger.Warn.Printf("post-restore vault sync failed: %v", err)
 	}
 
+	return c.GetItem(name)
+}
+
+// SetItemCollections assigns an org item to the named collections (move/assign
+// within its organization), then re-syncs. Returns the refreshed item. Personal
+// items (no org) cannot be assigned to collections via this path.
+func (c *Client) SetItemCollections(name string, collectionNames []string) (DecryptedItem, error) {
+	item, err := c.GetItem(name)
+	if err != nil {
+		return DecryptedItem{}, err
+	}
+	if len(item.CollectionIDs) == 0 {
+		return DecryptedItem{}, fmt.Errorf("item %q is in the personal vault; moving personal items into a collection (share) is not yet supported", name)
+	}
+
+	colIDs := make([]string, 0, len(collectionNames))
+	for _, n := range collectionNames {
+		_, id, err := c.ResolveCollection(n)
+		if err != nil {
+			return DecryptedItem{}, err
+		}
+		colIDs = append(colIDs, id)
+	}
+
+	if err := c.api.SetCipherCollections(item.ID, colIDs); err != nil {
+		return DecryptedItem{}, err
+	}
+	if err := c.syncVault(); err != nil {
+		logger.Warn.Printf("post-collections sync failed: %v", err)
+	}
 	return c.GetItem(name)
 }
 

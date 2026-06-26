@@ -11,6 +11,8 @@ import (
 	"github.com/Turbootzz/vaultwarden-api/internal/validators"
 	"github.com/Turbootzz/vaultwarden-api/internal/vaultwarden"
 	"github.com/Turbootzz/vaultwarden-api/pkg/logger"
+	"github.com/Turbootzz/vaultwarden-api/pkg/passgen"
+	"github.com/Turbootzz/vaultwarden-api/pkg/totp"
 )
 
 // decodeName URL-decodes a path parameter (Fiber does not auto-decode).
@@ -277,6 +279,45 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 	})
 }
 
+// GetTOTP handles GET /totp/:name — computes the current TOTP code for a login
+// item that has a TOTP seed configured.
+func (h *Handler) GetTOTP(c *fiber.Ctx) error {
+	itemName := decodeName(c.Params("name"))
+	if itemName == "" || !validators.IsValidSecretName(itemName) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "invalid item name",
+		})
+	}
+
+	item, err := h.vaultClient.GetItem(itemName)
+	if err != nil {
+		h.aud(c, "get_totp", itemName, audit.ResultError, "not found")
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item not found"})
+	}
+	if !h.authorizeItem(c, "get_totp", item) {
+		return nil
+	}
+	if item.TOTP == "" {
+		h.aud(c, "get_totp", item.Name, audit.ResultError, "no totp")
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item has no TOTP configured"})
+	}
+
+	code, remaining, err := totp.Now(item.TOTP)
+	if err != nil {
+		h.aud(c, "get_totp", item.Name, audit.ResultError, "compute failed")
+		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
+			"error": "failed to compute TOTP: " + err.Error(),
+		})
+	}
+
+	h.aud(c, "get_totp", item.Name, audit.ResultOK, "")
+	return c.JSON(fiber.Map{
+		"name":              item.Name,
+		"code":              code,
+		"seconds_remaining": remaining,
+	})
+}
+
 // createItemRequest is the JSON body for POST /items. Name is required; all
 // other fields are optional. A target org collection may be named via
 // "collection" (resolved by name) or supplied explicitly via "organizationId"
@@ -496,17 +537,147 @@ func (h *Handler) ListCollections(c *fiber.Ctx) error {
 	return c.JSON(h.vaultClient.Collections())
 }
 
-// SearchItems handles GET /search?q=keyword — returns matching items by keyword (no secrets).
-func (h *Handler) SearchItems(c *fiber.Ctx) error {
-	query := c.Query("q")
-	if query == "" {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "query parameter 'q' is required",
+// generateRequest is the body for POST /generate.
+type generateRequest struct {
+	Mode       string `json:"mode"`       // "passphrase" (default) or "random"
+	Words      int    `json:"words"`      // passphrase: word count
+	Separator  string `json:"separator"`  // passphrase: word separator
+	Digits     int    `json:"digits"`     // passphrase: trailing digits / random: include digits
+	Length     int    `json:"length"`     // random: length
+	Upper      bool   `json:"upper"`      // random: include uppercase
+	Lower      bool   `json:"lower"`      // random: include lowercase
+	Symbols    bool   `json:"symbols"`    // random: include symbols
+	Capitalize *bool  `json:"capitalize"` // passphrase: capitalize words (default true)
+}
+
+// Generate handles POST /generate — returns a generated password/passphrase.
+// It never touches the vault, so it requires only the read scope.
+func (h *Handler) Generate(c *fiber.Ctx) error {
+	var req generateRequest
+	if err := c.BodyParser(&req); err != nil {
+		// An empty body is fine — use defaults.
+		req = generateRequest{}
+	}
+
+	var (
+		out string
+		err error
+	)
+	switch strings.ToLower(req.Mode) {
+	case "random":
+		out, err = passgen.Random(passgen.RandomOptions{
+			Length:  req.Length,
+			Upper:   req.Upper,
+			Lower:   req.Lower,
+			Digits:  req.Digits > 0,
+			Symbols: req.Symbols,
+		})
+	default: // passphrase
+		cap := true
+		if req.Capitalize != nil {
+			cap = *req.Capitalize
+		}
+		digits := req.Digits
+		if digits == 0 {
+			digits = 2
+		}
+		out, err = passgen.Passphrase(passgen.PassphraseOptions{
+			Words:      req.Words,
+			Separator:  req.Separator,
+			Digits:     digits,
+			Capitalize: cap,
+		})
+	}
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"error": "generation failed: " + err.Error(),
 		})
 	}
 
-	items := h.vaultClient.SearchItems(query)
-	return c.JSON(h.filterByScope(c, items))
+	h.aud(c, "generate", "", audit.ResultOK, req.Mode)
+	return c.JSON(fiber.Map{"password": out})
+}
+
+// setCollectionsRequest is the body for POST /item/:name/collections.
+type setCollectionsRequest struct {
+	Collections []string `json:"collections"` // collection names
+}
+
+// SetItemCollections handles POST /item/:name/collections — assigns an org
+// item to the named collections (move/assign within its organization).
+func (h *Handler) SetItemCollections(c *fiber.Ctx) error {
+	itemName := decodeName(c.Params("name"))
+	if itemName == "" || !validators.IsValidSecretName(itemName) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid item name"})
+	}
+
+	var req setCollectionsRequest
+	if err := c.BodyParser(&req); err != nil || len(req.Collections) == 0 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "at least one collection name is required",
+		})
+	}
+
+	// Authorize against the item's current collections.
+	item, err := h.vaultClient.GetItem(itemName)
+	if err != nil {
+		h.aud(c, "set_collections", itemName, audit.ResultError, "not found")
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "item not found"})
+	}
+	if !h.authorizeItem(c, "set_collections", item) {
+		return nil
+	}
+	// The calling key must also be allowed in every target collection.
+	if key := auth.KeyFromCtx(c); key != nil && !key.AllowsItem(req.Collections) {
+		h.aud(c, "set_collections", itemName, audit.ResultDenied, "target scope")
+		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+			"error": "key not permitted for one of the target collections",
+		})
+	}
+
+	updated, err := h.vaultClient.SetItemCollections(itemName, req.Collections)
+	if err != nil {
+		h.aud(c, "set_collections", itemName, audit.ResultError, err.Error())
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+			"error": "failed to set collections: " + err.Error(),
+		})
+	}
+
+	h.aud(c, "set_collections", itemName, audit.ResultOK, strings.Join(req.Collections, ","))
+	return c.JSON(fiber.Map{
+		"name":        updated.Name,
+		"type":        updated.Type,
+		"collections": req.Collections,
+	})
+}
+
+// SearchItems handles GET /search?q=keyword&uri=domain — returns ranked
+// candidate items (no secrets), scored by name and URI match, filtered to the
+// calling key's allowed collections. At least one of q or uri is required.
+func (h *Handler) SearchItems(c *fiber.Ctx) error {
+	query := c.Query("q")
+	uri := c.Query("uri")
+	if query == "" && uri == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error": "query parameter 'q' or 'uri' is required",
+		})
+	}
+
+	results := h.vaultClient.SearchRanked(query, uri)
+
+	// Collection-scope filtering.
+	key := auth.KeyFromCtx(c)
+	out := make([]vaultwarden.ScoredItem, 0, len(results))
+	for _, r := range results {
+		item, err := h.vaultClient.GetItem(r.Name)
+		if err != nil {
+			continue
+		}
+		if key != nil && key.AllowsItem(h.vaultClient.CollectionNamesForItem(item)) {
+			out = append(out, r)
+		}
+	}
+	return c.JSON(out)
 }
 
 // RefreshCache handles POST /refresh.

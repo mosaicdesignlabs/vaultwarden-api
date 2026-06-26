@@ -1,0 +1,38 @@
+package passgen
+
+// words is a curated, generic wordlist for passphrase generation. Words are
+// short, common, and lowercase; the generator capitalizes as configured.
+var words = []string{
+	"acorn", "amber", "anchor", "apple", "arrow", "atlas", "aurora", "autumn",
+	"badge", "bamboo", "banjo", "basil", "beacon", "beaver", "bishop", "blossom",
+	"bottle", "boulder", "branch", "breeze", "bridge", "bronze", "bubble", "bucket",
+	"buffalo", "button", "cabin", "cactus", "camel", "candle", "canoe", "canvas",
+	"canyon", "cargo", "carpet", "castle", "cedar", "cherry", "chimney", "cinder",
+	"circus", "clover", "cobalt", "comet", "compass", "copper", "coral", "cotton",
+	"cougar", "cricket", "crystal", "cymbal", "daisy", "dapper", "dazzle", "delta",
+	"diamond", "domino", "donkey", "dragon", "dynamo", "eagle", "ember", "emerald",
+	"engine", "falcon", "fennel", "ferry", "fiddle", "flamingo", "flint", "forest",
+	"fossil", "fountain", "foxglove", "galaxy", "garden", "garnet", "gazelle", "ginger",
+	"glacier", "glider", "granite", "gravel", "griffin", "guitar", "hammer", "harbor",
+	"harvest", "hazel", "heron", "hickory", "honey", "hornet", "ignite", "indigo",
+	"iris", "island", "ivory", "jackal", "jasmine", "jersey", "jigsaw", "jubilee",
+	"jungle", "juniper", "kangaroo", "kayak", "kernel", "kestrel", "kettle", "lagoon",
+	"lantern", "lattice", "lavender", "ledger", "lemon", "leopard", "lichen", "lighthouse",
+	"lilac", "lobster", "lotus", "lumber", "lynx", "magnet", "magnolia", "mallow",
+	"mango", "maple", "marble", "marigold", "marlin", "meadow", "mercury", "meteor",
+	"mimosa", "minnow", "mirror", "mohair", "monsoon", "moose", "mosaic", "muffin",
+	"mulberry", "mustang", "nebula", "nectar", "needle", "nickel", "nimbus", "nutmeg",
+	"oasis", "ocelot", "olive", "onyx", "opal", "orchid", "osprey", "otter",
+	"oyster", "paddle", "panther", "papaya", "parsley", "pebble", "pelican", "pepper",
+	"petal", "pewter", "phoenix", "pigeon", "pillow", "pistol", "pixel", "planet",
+	"plasma", "plover", "plum", "pollen", "poppy", "prairie", "prism", "puffin",
+	"pumpkin", "quail", "quartz", "quiver", "rabbit", "raccoon", "radish", "rapids",
+	"raven", "ribbon", "ripple", "river", "robin", "rocket", "rooster", "rosemary",
+	"saffron", "sage", "salmon", "sapphire", "scarlet", "sequoia", "shadow", "shamrock",
+	"shrimp", "silver", "sienna", "sled", "sundial", "sparrow", "spruce", "stallion",
+	"starfish", "summit", "sunset", "swallow", "sycamore", "tangerine", "teapot", "tempest",
+	"thistle", "thunder", "tiger", "timber", "topaz", "torch", "tornado", "tortoise",
+	"toucan", "tulip", "tundra", "turtle", "umbrella", "unicorn", "valley", "velvet",
+	"violet", "volcano", "walnut", "walrus", "wanderer", "wasabi", "waterfall", "weasel",
+	"whisker", "willow", "windmill", "wombat", "yarrow", "zebra", "zenith", "zephyr",
+}

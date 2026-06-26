@@ -136,10 +136,13 @@ func main() {
 
 	api.Get("/secret/:name", read, h.GetSecret)
 	api.Get("/item/:name", read, h.GetItem)
+	api.Get("/totp/:name", read, h.GetTOTP)
 	api.Post("/item/:name", write, h.UpdateItem)
 	api.Post("/item/:name/restore", write, h.RestoreItem)
+	api.Post("/item/:name/collections", write, h.SetItemCollections)
 	api.Delete("/item/:name", del, h.DeleteItem)
 	api.Post("/items", write, h.CreateItem)
+	api.Post("/generate", read, h.Generate)
 	api.Get("/items", read, h.ListItems)
 	api.Get("/collections", read, h.ListCollections)
 	api.Get("/search", read, h.SearchItems)

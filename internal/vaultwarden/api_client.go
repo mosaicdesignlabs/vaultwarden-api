@@ -1101,6 +1101,38 @@ func (ac *APIClient) RestoreCipher(id string) error {
 	return ac.cipherAction("PUT", "/api/ciphers/"+id+"/restore")
 }
 
+// SetCipherCollections assigns an (org) cipher to the given collection IDs.
+func (ac *APIClient) SetCipherCollections(id string, collectionIDs []string) error {
+	if err := ac.EnsureValidToken(); err != nil {
+		return fmt.Errorf("ensure token: %w", err)
+	}
+	ac.mu.RLock()
+	token := ac.accessToken
+	ac.mu.RUnlock()
+
+	body, err := json.Marshal(map[string]interface{}{"collectionIds": collectionIDs})
+	if err != nil {
+		return fmt.Errorf("marshal collections: %w", err)
+	}
+	req, err := http.NewRequest("POST", ac.baseURL+"/api/ciphers/"+id+"/collections", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create collections request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := ac.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("collections request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("set collections failed (HTTP %d): %s", resp.StatusCode, string(respBody))
+	}
+	return nil
+}
+
 // cipherAction performs a simple authenticated state-change request on a cipher.
 func (ac *APIClient) cipherAction(method, path string) error {
 	if err := ac.EnsureValidToken(); err != nil {
