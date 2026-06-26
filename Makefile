@@ -1,4 +1,4 @@
-.PHONY: help build run clean test docker-build docker-run docker-push docker-buildx-setup dev tidy
+.PHONY: help build build-mcp run clean test docker-build docker-run docker-push docker-buildx-setup dev tidy
 
 # Variables
 APP_NAME=vaultwarden-api
@@ -17,6 +17,11 @@ build: tidy ## Build the application binary
 	@echo "Building $(APP_NAME)..."
 	CGO_ENABLED=0 go build -ldflags="-s -w" -o ./bin/$(APP_NAME) ./cmd/api
 	@echo "Build complete: ./bin/$(APP_NAME)"
+
+build-mcp: tidy ## Build the MCP stdio server binary
+	@echo "Building $(APP_NAME)-mcp..."
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o ./bin/$(APP_NAME)-mcp ./cmd/mcp
+	@echo "Build complete: ./bin/$(APP_NAME)-mcp"
 
 run: ## Run the application locally (requires .env file)
 	@echo "Starting $(APP_NAME)..."
