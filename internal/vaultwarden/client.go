@@ -127,27 +127,33 @@ func (c *Client) getItem(name string, includeDeleted bool) (DecryptedItem, error
 	return DecryptedItem{}, fmt.Errorf("item not found: %s", name)
 }
 
-// ItemSummary is a non-secret view of a vault item for listing.
+// ItemSummary is a non-secret view of a vault item for listing. Collections
+// carries the item's org collection names so callers can reason about scope
+// without a follow-up fetch per item; it is empty for personal-vault items.
 type ItemSummary struct {
-	Name string `json:"name"`
-	Type int    `json:"type"`
-	ID   string `json:"id"`
+	Name        string   `json:"name"`
+	Type        int      `json:"type"`
+	ID          string   `json:"id"`
+	Collections []string `json:"collections"`
 }
 
-// ListItems returns a summary of all items (names and types, no secrets).
+// ListItems returns a summary of all items (names, types and collections, no
+// secrets).
 func (c *Client) ListItems() []ItemSummary {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	byID := c.collectionsByID()
 	result := make([]ItemSummary, 0, len(c.items))
 	for _, item := range c.items {
 		if item.Deleted {
 			continue
 		}
 		result = append(result, ItemSummary{
-			Name: item.Name,
-			Type: item.Type,
-			ID:   item.ID,
+			Name:        item.Name,
+			Type:        item.Type,
+			ID:          item.ID,
+			Collections: collectionNames(byID, item),
 		})
 	}
 	return result
@@ -158,6 +164,7 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	byID := c.collectionsByID()
 	q := strings.ToLower(query)
 	var results []ItemSummary
 	for _, item := range c.items {
@@ -166,9 +173,10 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 		}
 		if strings.Contains(strings.ToLower(item.Name), q) {
 			results = append(results, ItemSummary{
-				Name: item.Name,
-				Type: item.Type,
-				ID:   item.ID,
+				Name:        item.Name,
+				Type:        item.Type,
+				ID:          item.ID,
+				Collections: collectionNames(byID, item),
 			})
 		}
 	}
@@ -177,11 +185,12 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 
 // ScoredItem is a search result with a relevance score and match reason.
 type ScoredItem struct {
-	Name   string `json:"name"`
-	Type   int    `json:"type"`
-	ID     string `json:"id"`
-	Score  int    `json:"score"`
-	Reason string `json:"reason"`
+	Name        string   `json:"name"`
+	Type        int      `json:"type"`
+	ID          string   `json:"id"`
+	Score       int      `json:"score"`
+	Reason      string   `json:"reason"`
+	Collections []string `json:"collections"`
 }
 
 // SearchRanked returns ranked candidate items for a free-text query and/or a
@@ -192,6 +201,7 @@ func (c *Client) SearchRanked(query, uri string) []ScoredItem {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	byID := c.collectionsByID()
 	q := strings.ToLower(strings.TrimSpace(query))
 	host := hostFromURI(uri)
 
@@ -239,6 +249,7 @@ func (c *Client) SearchRanked(query, uri string) []ScoredItem {
 		if score > 0 {
 			results = append(results, ScoredItem{
 				Name: item.Name, Type: item.Type, ID: item.ID, Score: score, Reason: reason,
+				Collections: collectionNames(byID, item),
 			})
 		}
 	}
@@ -323,15 +334,22 @@ func (c *Client) Collections() []CollectionInfo {
 	return c.api.Collections()
 }
 
-// CollectionNamesForItem maps an item's collection IDs to their names. Returns
-// an empty slice for personal-vault items (no collections).
-func (c *Client) CollectionNamesForItem(item DecryptedItem) []string {
+// collectionsByID snapshots the collection id→name index once, so bulk callers
+// (list, search) resolve names in O(1) per item instead of rebuilding the map.
+func (c *Client) collectionsByID() map[string]string {
+	cols := c.api.Collections()
+	byID := make(map[string]string, len(cols))
+	for _, col := range cols {
+		byID[col.ID] = col.Name
+	}
+	return byID
+}
+
+// collectionNames maps one item's collection IDs to names against a prebuilt
+// index. Returns nil for personal-vault items (no collections).
+func collectionNames(byID map[string]string, item DecryptedItem) []string {
 	if len(item.CollectionIDs) == 0 {
 		return nil
-	}
-	byID := make(map[string]string)
-	for _, col := range c.api.Collections() {
-		byID[col.ID] = col.Name
 	}
 	names := make([]string, 0, len(item.CollectionIDs))
 	for _, id := range item.CollectionIDs {
@@ -340,6 +358,12 @@ func (c *Client) CollectionNamesForItem(item DecryptedItem) []string {
 		}
 	}
 	return names
+}
+
+// CollectionNamesForItem maps an item's collection IDs to their names. Returns
+// an empty slice for personal-vault items (no collections).
+func (c *Client) CollectionNamesForItem(item DecryptedItem) []string {
+	return collectionNames(c.collectionsByID(), item)
 }
 
 // CreateItem creates a new vault item, then re-syncs so the cache reflects it.

@@ -36,7 +36,22 @@ paths:
       summary: Get a full item (login fields, notes, custom fields, card, sshKey)
       parameters: [{ $ref: "#/components/parameters/Name" }]
       responses:
-        "200": { description: Item }
+        "200":
+          description: Item. `collections` lists the org collections the item belongs to (empty for personal-vault items).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  type: { type: integer }
+                  username: { type: string }
+                  password: { type: string }
+                  uri: { type: string }
+                  notes: { type: string }
+                  totp: { type: string }
+                  fields: { type: object, additionalProperties: { type: string } }
+                  collections: { type: array, items: { type: string } }
         "404": { description: Not found / out of scope }
     post:
       summary: Update fields of an existing item
@@ -100,9 +115,21 @@ paths:
                   seconds_remaining: { type: integer }
   /items:
     get:
-      summary: List item names + types visible to this key (no secrets)
+      summary: List item names + types + collections visible to this key (no secrets)
       responses:
-        "200": { description: List }
+        "200":
+          description: List
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    type: { type: integer }
+                    id: { type: string }
+                    collections: { type: array, items: { type: string } }
     post:
       summary: Create a new item
       requestBody:
@@ -178,6 +205,7 @@ paths:
                     id: { type: string }
                     score: { type: integer }
                     reason: { type: string }
+                    collections: { type: array, items: { type: string } }
   /refresh:
     post:
       summary: Force a vault re-sync

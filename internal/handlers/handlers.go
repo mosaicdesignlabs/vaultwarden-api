@@ -150,12 +150,13 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 	h.aud(c, "get_item", item.Name, audit.ResultOK, "")
 
 	result := fiber.Map{
-		"name":     item.Name,
-		"type":     item.Type,
-		"username": item.Username,
-		"password": item.Password,
-		"uri":      item.URI,
-		"notes":    item.Notes,
+		"name":        item.Name,
+		"type":        item.Type,
+		"username":    item.Username,
+		"password":    item.Password,
+		"uri":         item.URI,
+		"notes":       item.Notes,
+		"collections": h.vaultClient.CollectionNamesForItem(item),
 	}
 	if item.TOTP != "" {
 		result["totp"] = item.TOTP
@@ -518,23 +519,30 @@ func (h *Handler) filterByScope(c *fiber.Ctx, items []vaultwarden.ItemSummary) [
 	if key == nil {
 		return nil
 	}
-	// Fast path: a key with no collection restriction and personal access sees all.
 	out := make([]vaultwarden.ItemSummary, 0, len(items))
 	for _, s := range items {
-		item, err := h.vaultClient.GetItem(s.Name)
-		if err != nil {
-			continue
-		}
-		if key.AllowsItem(h.vaultClient.CollectionNamesForItem(item)) {
+		if key.AllowsItem(s.Collections) {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
-// ListCollections handles GET /collections — returns org collection names + ids.
+// ListCollections handles GET /collections — returns org collection names + ids,
+// narrowed to the ones the calling key is scoped to.
 func (h *Handler) ListCollections(c *fiber.Ctx) error {
-	return c.JSON(h.vaultClient.Collections())
+	key := auth.KeyFromCtx(c)
+	if key == nil {
+		return c.JSON([]vaultwarden.CollectionInfo{})
+	}
+	all := h.vaultClient.Collections()
+	out := make([]vaultwarden.CollectionInfo, 0, len(all))
+	for _, col := range all {
+		if key.AllowsItem([]string{col.Name}) {
+			out = append(out, col)
+		}
+	}
+	return c.JSON(out)
 }
 
 // generateRequest is the body for POST /generate.
@@ -669,11 +677,7 @@ func (h *Handler) SearchItems(c *fiber.Ctx) error {
 	key := auth.KeyFromCtx(c)
 	out := make([]vaultwarden.ScoredItem, 0, len(results))
 	for _, r := range results {
-		item, err := h.vaultClient.GetItem(r.Name)
-		if err != nil {
-			continue
-		}
-		if key != nil && key.AllowsItem(h.vaultClient.CollectionNamesForItem(item)) {
+		if key != nil && key.AllowsItem(r.Collections) {
 			out = append(out, r)
 		}
 	}
