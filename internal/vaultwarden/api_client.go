@@ -100,6 +100,27 @@ type SyncLogin struct {
 	URIs     []struct {
 		URI *string `json:"uri"`
 	} `json:"uris"`
+	// Fido2Credentials are Bitwarden passkeys. Every string field except
+	// CreationDate is an EncString; drop them on the floor and has_fido2
+	// stays false even when the web vault shows a passkey.
+	Fido2Credentials []SyncFido2Credential `json:"fido2Credentials"`
+}
+
+// SyncFido2Credential is one encrypted Bitwarden passkey on a login cipher.
+type SyncFido2Credential struct {
+	CredentialID    *string `json:"credentialId"`
+	KeyType         *string `json:"keyType"`
+	KeyAlgorithm    *string `json:"keyAlgorithm"`
+	KeyCurve        *string `json:"keyCurve"`
+	KeyValue        *string `json:"keyValue"`
+	RpID            *string `json:"rpId"`
+	UserHandle      *string `json:"userHandle"`
+	UserName        *string `json:"userName"`
+	Counter         *string `json:"counter"`
+	RpName          *string `json:"rpName"`
+	UserDisplayName *string `json:"userDisplayName"`
+	Discoverable    *string `json:"discoverable"`
+	CreationDate    *string `json:"creationDate"`
 }
 
 // SyncCard contains encrypted card data.
@@ -466,12 +487,33 @@ type DecryptedItem struct {
 	SSHPublicKey   string
 	SSHFingerprint string
 
+	// Fido2Credentials are decrypted Bitwarden passkeys (login items only).
+	// KeyValue is the PKCS#8 private key — never log it.
+	Fido2Credentials []DecryptedFido2
+
 	// CollectionIDs are the org collection IDs this cipher belongs to (empty
 	// for personal-vault items). Used for collection-scoped access control.
 	CollectionIDs []string
 
 	// Deleted is true when the item is in the trash (soft-deleted).
 	Deleted bool
+}
+
+// DecryptedFido2 is one decrypted Bitwarden passkey.
+type DecryptedFido2 struct {
+	CredentialID    string
+	KeyType         string
+	KeyAlgorithm    string
+	KeyCurve        string
+	KeyValue        string
+	RpID            string
+	UserHandle      string
+	UserName        string
+	Counter         string
+	RpName          string
+	UserDisplayName string
+	Discoverable    string
+	CreationDate    string
 }
 
 // decryptCipher decrypts a single vault cipher into a DecryptedItem.
@@ -509,6 +551,9 @@ func decryptCipher(c SyncCipher, key SymmetricKey) (DecryptedItem, error) {
 		}
 		if c.Login.Totp != nil {
 			item.TOTP, _ = DecryptStr(*c.Login.Totp, key)
+		}
+		if len(c.Login.Fido2Credentials) > 0 {
+			item.Fido2Credentials = decryptFido2Credentials(c.Login.Fido2Credentials, key)
 		}
 	}
 
@@ -559,6 +604,45 @@ func decryptCipher(c SyncCipher, key SymmetricKey) (DecryptedItem, error) {
 	}
 
 	return item, nil
+}
+
+func decStrPtr(enc *string, key SymmetricKey) string {
+	if enc == nil || *enc == "" {
+		return ""
+	}
+	plain, err := DecryptStr(*enc, key)
+	if err != nil {
+		return ""
+	}
+	return plain
+}
+
+func decryptFido2Credentials(creds []SyncFido2Credential, key SymmetricKey) []DecryptedFido2 {
+	out := make([]DecryptedFido2, 0, len(creds))
+	for _, c := range creds {
+		item := DecryptedFido2{
+			CredentialID:    decStrPtr(c.CredentialID, key),
+			KeyType:         decStrPtr(c.KeyType, key),
+			KeyAlgorithm:    decStrPtr(c.KeyAlgorithm, key),
+			KeyCurve:        decStrPtr(c.KeyCurve, key),
+			KeyValue:        decStrPtr(c.KeyValue, key),
+			RpID:            decStrPtr(c.RpID, key),
+			UserHandle:      decStrPtr(c.UserHandle, key),
+			UserName:        decStrPtr(c.UserName, key),
+			Counter:         decStrPtr(c.Counter, key),
+			RpName:          decStrPtr(c.RpName, key),
+			UserDisplayName: decStrPtr(c.UserDisplayName, key),
+			Discoverable:    decStrPtr(c.Discoverable, key),
+		}
+		if c.CreationDate != nil {
+			item.CreationDate = *c.CreationDate
+		}
+		if item.KeyValue == "" && item.CredentialID == "" {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // prelogin fetches KDF parameters for the given email.

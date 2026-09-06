@@ -135,6 +135,7 @@ type ItemSummary struct {
 	Type        int      `json:"type"`
 	ID          string   `json:"id"`
 	Collections []string `json:"collections"`
+	HasFido2    bool     `json:"has_fido2"`
 }
 
 // ListItems returns a summary of all items (names, types and collections, no
@@ -154,6 +155,7 @@ func (c *Client) ListItems() []ItemSummary {
 			Type:        item.Type,
 			ID:          item.ID,
 			Collections: collectionNames(byID, item),
+			HasFido2:    len(item.Fido2Credentials) > 0,
 		})
 	}
 	return result
@@ -177,6 +179,7 @@ func (c *Client) SearchItems(query string) []ItemSummary {
 				Type:        item.Type,
 				ID:          item.ID,
 				Collections: collectionNames(byID, item),
+				HasFido2:    len(item.Fido2Credentials) > 0,
 			})
 		}
 	}
@@ -473,6 +476,33 @@ func (c *Client) Stop() {
 	close(c.stopSync)
 }
 
+// indexItems builds the name and id indexes. Name is unique in the lookup
+// map, so a trashed cipher that shares a live item's name must not win —
+// otherwise GET /item/:name 404s while the Bitwarden app still shows the live
+// copy (a delete-and-recreate is the case that taught this).
+func indexItems(items []DecryptedItem) (byName, byID map[string]DecryptedItem) {
+	byName = make(map[string]DecryptedItem, len(items))
+	byID = make(map[string]DecryptedItem, len(items))
+	for _, item := range items {
+		key := strings.ToLower(item.Name)
+		if existing, ok := byName[key]; ok {
+			if existing.Deleted && !item.Deleted {
+				byName[key] = item
+				logger.Warn.Printf("vault name collision %q: keeping live over trash", item.Name)
+			} else if !existing.Deleted && item.Deleted {
+				logger.Warn.Printf("vault name collision %q: keeping live over trash", item.Name)
+			} else {
+				byName[key] = item
+				logger.Warn.Printf("vault name collision %q: last-write wins (deleted=%v)", item.Name, item.Deleted)
+			}
+		} else {
+			byName[key] = item
+		}
+		byID[item.ID] = item
+	}
+	return byName, byID
+}
+
 // syncVault fetches and decrypts all items from the vault.
 func (c *Client) syncVault() error {
 	items, err := c.api.Sync()
@@ -480,14 +510,7 @@ func (c *Client) syncVault() error {
 		return err
 	}
 
-	newItems := make(map[string]DecryptedItem, len(items))
-	newByID := make(map[string]DecryptedItem, len(items))
-
-	for _, item := range items {
-		key := strings.ToLower(item.Name)
-		newItems[key] = item
-		newByID[item.ID] = item
-	}
+	newItems, newByID := indexItems(items)
 
 	c.mu.Lock()
 	c.items = newItems

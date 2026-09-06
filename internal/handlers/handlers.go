@@ -181,6 +181,28 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 			"keyFingerprint": item.SSHFingerprint,
 		}
 	}
+	if len(item.Fido2Credentials) > 0 {
+		creds := make([]fiber.Map, 0, len(item.Fido2Credentials))
+		for _, fc := range item.Fido2Credentials {
+			creds = append(creds, fiber.Map{
+				"credentialId":    fc.CredentialID,
+				"keyType":         fc.KeyType,
+				"keyAlgorithm":    fc.KeyAlgorithm,
+				"keyCurve":        fc.KeyCurve,
+				"keyValue":        fc.KeyValue,
+				"rpId":            fc.RpID,
+				"userHandle":      fc.UserHandle,
+				"userName":        fc.UserName,
+				"counter":         fc.Counter,
+				"rpName":          fc.RpName,
+				"userDisplayName": fc.UserDisplayName,
+				"discoverable":    fc.Discoverable,
+				"creationDate":    fc.CreationDate,
+			})
+		}
+		result["fido2Credentials"] = creds
+		result["has_fido2"] = true
+	}
 
 	return c.JSON(result)
 }
