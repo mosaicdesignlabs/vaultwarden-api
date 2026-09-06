@@ -772,3 +772,71 @@ func TestDecryptCipher_PersonalItemStillWorks(t *testing.T) {
 		t.Errorf("got name %q, want %q", item.Name, "PERSONAL_SECRET")
 	}
 }
+
+func TestDecryptCipher_Fido2Credentials(t *testing.T) {
+	key := SymmetricKey{
+		EncKey: make([]byte, 32),
+		MacKey: make([]byte, 32),
+	}
+	for i := range key.EncKey {
+		key.EncKey[i] = byte(i)
+	}
+	for i := range key.MacKey {
+		key.MacKey[i] = byte(i + 32)
+	}
+
+	mustEnc := func(plain string) *string {
+		s, err := EncryptStr(plain, key)
+		if err != nil {
+			t.Fatalf("encrypt %q: %v", plain, err)
+		}
+		return &s
+	}
+
+	name, err := EncryptStr("login.example.com", key)
+	if err != nil {
+		t.Fatalf("encrypt name: %v", err)
+	}
+	creation := "2026-09-05T21:38:00.000Z"
+	cipher := SyncCipher{
+		ID:   "login-1",
+		Type: CipherTypeLogin,
+		Name: name,
+		Login: &SyncLogin{
+			Fido2Credentials: []SyncFido2Credential{{
+				CredentialID: mustEnc("cred-id-1"),
+				KeyType:      mustEnc("public-key"),
+				KeyAlgorithm: mustEnc("ECDSA"),
+				KeyCurve:     mustEnc("P-256"),
+				KeyValue:     mustEnc("PKCS8-PRIVATE-KEY"),
+				RpID:         mustEnc("example.com"),
+				UserHandle:   mustEnc("handle"),
+				UserName:     mustEnc("user@example.com"),
+				Counter:      mustEnc("3"),
+				Discoverable: mustEnc("true"),
+				CreationDate: &creation,
+			}},
+		},
+	}
+
+	item, err := decryptCipher(cipher, key)
+	if err != nil {
+		t.Fatalf("decryptCipher: %v", err)
+	}
+	if len(item.Fido2Credentials) != 1 {
+		t.Fatalf("got %d fido2 credentials, want 1", len(item.Fido2Credentials))
+	}
+	fc := item.Fido2Credentials[0]
+	if fc.RpID != "example.com" {
+		t.Errorf("rpId = %q", fc.RpID)
+	}
+	if fc.KeyValue != "PKCS8-PRIVATE-KEY" {
+		t.Errorf("keyValue mismatch")
+	}
+	if fc.CredentialID != "cred-id-1" || fc.Counter != "3" {
+		t.Errorf("credentialId=%q counter=%q", fc.CredentialID, fc.Counter)
+	}
+	if fc.CreationDate != creation {
+		t.Errorf("creationDate = %q", fc.CreationDate)
+	}
+}
