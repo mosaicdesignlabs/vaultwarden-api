@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/Turbootzz/vaultwarden-api/pkg/logger"
+	"github.com/google/uuid"
 )
 
 // PreloginResponse contains the KDF parameters from the server.
@@ -57,10 +57,10 @@ type CollectionInfo struct {
 
 // SyncProfile contains user profile info.
 type SyncProfile struct {
-	ID            string           `json:"id"`
-	Email         string           `json:"email"`
-	Key           string           `json:"key"`
-	PrivateKey    string           `json:"privateKey"`
+	ID            string             `json:"id"`
+	Email         string             `json:"email"`
+	Key           string             `json:"key"`
+	PrivateKey    string             `json:"privateKey"`
 	Organizations []SyncOrganization `json:"organizations"`
 }
 
@@ -73,22 +73,22 @@ type SyncOrganization struct {
 
 // SyncCipher represents an encrypted vault item from the sync response.
 type SyncCipher struct {
-	ID             string      `json:"id"`
-	Type           int         `json:"type"`
-	OrganizationID *string     `json:"organizationId"`
+	ID             string  `json:"id"`
+	Type           int     `json:"type"`
+	OrganizationID *string `json:"organizationId"`
 	// Key is the optional per-cipher encryption key (newer Bitwarden clients
 	// encrypt item data with an individual key, itself encrypted with the
 	// user/org key). When present, all item fields must be decrypted with
 	// this key instead of the user/org key.
-	Key  *string `json:"key"`
-	Name string  `json:"name"`
-	Notes          *string     `json:"notes"`
-	Login          *SyncLogin  `json:"login"`
-	Card           *SyncCard   `json:"card"`
-	SSHKey         *SyncSSHKey `json:"sshKey"`
-	Fields         []SyncField `json:"fields"`
-	CollectionIDs  []string    `json:"collectionIds"`
-	DeletedDate    *string     `json:"deletedDate"`
+	Key           *string     `json:"key"`
+	Name          string      `json:"name"`
+	Notes         *string     `json:"notes"`
+	Login         *SyncLogin  `json:"login"`
+	Card          *SyncCard   `json:"card"`
+	SSHKey        *SyncSSHKey `json:"sshKey"`
+	Fields        []SyncField `json:"fields"`
+	CollectionIDs []string    `json:"collectionIds"`
+	DeletedDate   *string     `json:"deletedDate"`
 }
 
 // SyncLogin contains encrypted login data.
@@ -763,6 +763,9 @@ func (ac *APIClient) fetchProfileKey() (string, error) {
 
 // UpdatableFields are the login/item fields UpdateCipherFields can modify.
 // Keys: "password", "username", "uri", "totp", "notes", "name".
+// Custom fields are a separate map (name → new value), merged by
+// mergeCustomFields: named fields are replaced, unknown names are added,
+// every other custom field is left encrypted as-is.
 var UpdatableFields = []string{"password", "username", "uri", "totp", "notes", "name"}
 
 // keyForCipher resolves the symmetric key that a cipher's fields are encrypted
@@ -851,11 +854,11 @@ func (ac *APIClient) putCipher(id string, body map[string]interface{}) error {
 }
 
 // UpdateCipherFields re-encrypts and writes the requested fields of an existing
-// cipher. Only the named fields are re-encrypted; every other encrypted value
-// (custom fields, card/identity data, untouched login fields, URIs) is passed
-// back to the server verbatim, so unrelated data cannot be corrupted.
-func (ac *APIClient) UpdateCipherFields(id string, updates map[string]string) error {
-	if len(updates) == 0 {
+// cipher. Only the named login fields are re-encrypted. customFields merges
+// into the cipher's custom fields (replace by name, add missing). Every other
+// encrypted value is passed back verbatim, so unrelated data cannot be corrupted.
+func (ac *APIClient) UpdateCipherFields(id string, updates map[string]string, customFields map[string]string) error {
+	if len(updates) == 0 && len(customFields) == 0 {
 		return fmt.Errorf("no fields to update")
 	}
 	if err := ac.EnsureValidToken(); err != nil {
@@ -960,7 +963,85 @@ func (ac *APIClient) UpdateCipherFields(id string, updates map[string]string) er
 		body["login"] = outLogin
 	}
 
+	if len(customFields) > 0 {
+		merged, err := mergeCustomFields(cur["fields"], customFields, key)
+		if err != nil {
+			return fmt.Errorf("merge custom fields: %w", err)
+		}
+		body["fields"] = merged
+	}
+
 	return ac.putCipher(id, body)
+}
+
+// mergeCustomFields re-encrypts named custom fields and appends any that are
+// not already on the cipher. Existing fields keep their type and linkedId.
+// New fields are hidden (Bitwarden type 1), matching CreateCipher.
+func mergeCustomFields(existing interface{}, updates map[string]string, key SymmetricKey) ([]interface{}, error) {
+	enc := func(plain string) (string, error) { return EncryptStr(plain, key) }
+	pending := make(map[string]string, len(updates))
+	for name, value := range updates {
+		pending[name] = value
+	}
+
+	var raw []interface{}
+	if existing != nil {
+		var ok bool
+		raw, ok = existing.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("cipher fields are not a list")
+		}
+	}
+
+	out := make([]interface{}, 0, len(raw)+len(pending))
+	for _, item := range raw {
+		fm, ok := item.(map[string]interface{})
+		if !ok {
+			out = append(out, item)
+			continue
+		}
+		name, err := DecryptStr(asString(fm["name"]), key)
+		if err != nil || name == "" {
+			out = append(out, fm)
+			continue
+		}
+		value, replace := pending[name]
+		if !replace {
+			out = append(out, fm)
+			continue
+		}
+		encValue, err := enc(value)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt field %q: %w", name, err)
+		}
+		updated := map[string]interface{}{
+			"type":  fm["type"],
+			"name":  fm["name"],
+			"value": encValue,
+		}
+		if linked, ok := fm["linkedId"]; ok {
+			updated["linkedId"] = linked
+		}
+		out = append(out, updated)
+		delete(pending, name)
+	}
+
+	for name, value := range pending {
+		encName, err := enc(name)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt field name %q: %w", name, err)
+		}
+		encValue, err := enc(value)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt field %q: %w", name, err)
+		}
+		out = append(out, map[string]interface{}{
+			"type":  1,
+			"name":  encName,
+			"value": encValue,
+		})
+	}
+	return out, nil
 }
 
 // Collections returns the cached, decrypted org collections (name + ids).

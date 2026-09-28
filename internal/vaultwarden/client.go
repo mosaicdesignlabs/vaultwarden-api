@@ -286,16 +286,23 @@ func hostFromURI(s string) string {
 	return strings.TrimPrefix(host, "www.")
 }
 
-// UpdateItem re-encrypts and writes the given fields of an existing item
+// UpdateItem re-encrypts and writes the given login fields of an existing item
 // (looked up by exact or partial name), then re-syncs so the cache reflects
 // the change. Returns the refreshed item.
 func (c *Client) UpdateItem(name string, updates map[string]string) (DecryptedItem, error) {
+	return c.UpdateItemFields(name, updates, nil)
+}
+
+// UpdateItemFields is UpdateItem plus a custom-field merge. customFields
+// replaces existing fields by name and appends names that are not on the item.
+// Pass nil to leave custom fields untouched.
+func (c *Client) UpdateItemFields(name string, updates map[string]string, customFields map[string]string) (DecryptedItem, error) {
 	item, err := c.GetItem(name)
 	if err != nil {
 		return DecryptedItem{}, err
 	}
 
-	if err := c.api.UpdateCipherFields(item.ID, updates); err != nil {
+	if err := c.api.UpdateCipherFields(item.ID, updates, customFields); err != nil {
 		return DecryptedItem{}, err
 	}
 

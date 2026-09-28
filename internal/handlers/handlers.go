@@ -5,7 +5,6 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/gofiber/fiber/v2"
 	"github.com/Turbootzz/vaultwarden-api/internal/audit"
 	"github.com/Turbootzz/vaultwarden-api/internal/auth"
 	"github.com/Turbootzz/vaultwarden-api/internal/validators"
@@ -13,6 +12,7 @@ import (
 	"github.com/Turbootzz/vaultwarden-api/pkg/logger"
 	"github.com/Turbootzz/vaultwarden-api/pkg/passgen"
 	"github.com/Turbootzz/vaultwarden-api/pkg/totp"
+	"github.com/gofiber/fiber/v2"
 )
 
 // decodeName URL-decodes a path parameter (Fiber does not auto-decode).
@@ -210,12 +210,13 @@ func (h *Handler) GetItem(c *fiber.Ctx) error {
 // updateItemRequest is the JSON body for POST /item/:name. Only the provided
 // (non-nil) fields are updated; everything else on the item is preserved.
 type updateItemRequest struct {
-	Password *string `json:"password"`
-	Username *string `json:"username"`
-	URI      *string `json:"uri"`
-	Totp     *string `json:"totp"`
-	Notes    *string `json:"notes"`
-	Name     *string `json:"name"`
+	Password *string           `json:"password"`
+	Username *string           `json:"username"`
+	URI      *string           `json:"uri"`
+	Totp     *string           `json:"totp"`
+	Notes    *string           `json:"notes"`
+	Name     *string           `json:"name"`
+	Fields   map[string]string `json:"fields"`
 }
 
 // UpdateItem handles POST /item/:name — re-encrypts and writes the supplied
@@ -262,7 +263,7 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 		updates["name"] = *req.Name
 	}
 
-	if len(updates) == 0 {
+	if len(updates) == 0 && len(req.Fields) == 0 {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "no updatable fields provided",
 		})
@@ -278,7 +279,7 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 		return nil
 	}
 
-	item, err := h.vaultClient.UpdateItem(itemName, updates)
+	item, err := h.vaultClient.UpdateItemFields(itemName, updates, req.Fields)
 	if err != nil {
 		logger.Error.Printf("Failed to update item (requested by IP: %s): %v", c.IP(), err)
 		h.aud(c, "update_item", itemName, audit.ResultError, err.Error())
@@ -288,9 +289,12 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 	}
 
 	// Log the change without leaking secret values.
-	changed := make([]string, 0, len(updates))
+	changed := make([]string, 0, len(updates)+len(req.Fields))
 	for k := range updates {
 		changed = append(changed, k)
+	}
+	for k := range req.Fields {
+		changed = append(changed, "field:"+k)
 	}
 	logger.Info.Printf("Vault item updated (%d field(s): %v) by IP %s", len(changed), changed, c.IP())
 	h.aud(c, "update_item", item.Name, audit.ResultOK, strings.Join(changed, ","))
