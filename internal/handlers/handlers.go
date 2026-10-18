@@ -3,6 +3,7 @@ package handlers
 
 import (
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Turbootzz/vaultwarden-api/internal/audit"
@@ -217,6 +218,8 @@ type updateItemRequest struct {
 	Notes    *string           `json:"notes"`
 	Name     *string           `json:"name"`
 	Fields   map[string]string `json:"fields"`
+	// PasskeyCounter raises the first passkey's sign counter; it may only go up.
+	PasskeyCounter *uint32 `json:"passkey_counter"`
 }
 
 // UpdateItem handles POST /item/:name — re-encrypts and writes the supplied
@@ -261,6 +264,9 @@ func (h *Handler) UpdateItem(c *fiber.Ctx) error {
 	}
 	if req.Name != nil {
 		updates["name"] = *req.Name
+	}
+	if req.PasskeyCounter != nil {
+		updates["passkey_counter"] = strconv.FormatUint(uint64(*req.PasskeyCounter), 10)
 	}
 
 	if len(updates) == 0 && len(req.Fields) == 0 {

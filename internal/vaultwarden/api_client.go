@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -762,11 +763,104 @@ func (ac *APIClient) fetchProfileKey() (string, error) {
 // --- Writing values back to the vault -------------------------------------
 
 // UpdatableFields are the login/item fields UpdateCipherFields can modify.
-// Keys: "password", "username", "uri", "totp", "notes", "name".
+// Keys: "password", "username", "uri", "totp", "notes", "name", and
+// "passkey_counter" (decimal; raises the first passkey's sign counter).
 // Custom fields are a separate map (name → new value), merged by
 // mergeCustomFields: named fields are replaced, unknown names are added,
 // every other custom field is left encrypted as-is.
-var UpdatableFields = []string{"password", "username", "uri", "totp", "notes", "name"}
+var UpdatableFields = []string{"password", "username", "uri", "totp", "notes", "name", "passkey_counter"}
+
+// buildLogin is the login object PUT back for a login cipher: every existing
+// field passes through encrypted as it was, then the requested ones are
+// re-encrypted. Vaultwarden replaces the whole login on PUT, so anything left
+// out here (passkeys above all) is deleted.
+func buildLogin(login map[string]interface{}, updates map[string]string, key SymmetricKey) (map[string]interface{}, error) {
+	enc := func(plain string) (string, error) { return EncryptStr(plain, key) }
+	out := make(map[string]interface{}, len(login)+4)
+	for k, v := range login {
+		out[k] = v
+	}
+	if uris, ok := login["uris"].([]interface{}); ok {
+		norm := make([]interface{}, 0, len(uris))
+		for _, u := range uris {
+			um, _ := u.(map[string]interface{})
+			if um == nil {
+				continue
+			}
+			norm = append(norm, map[string]interface{}{"uri": um["uri"], "match": um["match"]})
+		}
+		out["uris"] = norm
+	}
+	for _, f := range []string{"username", "password", "totp"} {
+		if v, ok := updates[f]; ok {
+			e, err := enc(v)
+			if err != nil {
+				return nil, err
+			}
+			out[f] = e
+		}
+	}
+	if v, ok := updates["uri"]; ok {
+		e, err := enc(v)
+		if err != nil {
+			return nil, err
+		}
+		out["uris"] = []interface{}{map[string]interface{}{"uri": e, "match": nil}}
+	}
+	if v, ok := updates["passkey_counter"]; ok {
+		if err := setPasskeyCounter(out, v, key); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// setPasskeyCounter raises the first passkey's sign counter, the one Bitwarden
+// clients sign with. A relying party rejects a counter at or below the last one
+// it saw, so the counter may only go up.
+func setPasskeyCounter(login map[string]interface{}, value string, key SymmetricKey) error {
+	next, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
+	if err != nil {
+		return fmt.Errorf("passkey_counter must be an unsigned 32-bit integer")
+	}
+	creds, _ := login["fido2Credentials"].([]interface{})
+	if len(creds) == 0 {
+		return fmt.Errorf("item has no passkey")
+	}
+	src, ok := creds[0].(map[string]interface{})
+	if !ok {
+		return fmt.Errorf("passkey is malformed")
+	}
+	var cur uint64
+	if raw := asString(src["counter"]); raw != "" {
+		plain, err := DecryptStr(raw, key)
+		if err != nil {
+			return fmt.Errorf("decrypt passkey counter: %w", err)
+		}
+		if plain != "" {
+			if cur, err = strconv.ParseUint(plain, 10, 32); err != nil {
+				return fmt.Errorf("stored passkey counter %q is not a number", plain)
+			}
+		}
+	}
+	if next <= cur {
+		return fmt.Errorf("passkey_counter %d is not above the stored %d", next, cur)
+	}
+	e, err := EncryptStr(strconv.FormatUint(next, 10), key)
+	if err != nil {
+		return err
+	}
+	dst := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	dst["counter"] = e
+	out := make([]interface{}, len(creds))
+	copy(out, creds)
+	out[0] = dst
+	login["fido2Credentials"] = out
+	return nil
+}
 
 // keyForCipher resolves the symmetric key that a cipher's fields are encrypted
 // with: the user key, or the org key when the cipher belongs to an org, then
@@ -912,55 +1006,13 @@ func (ac *APIClient) UpdateCipherFields(id string, updates map[string]string, cu
 	// Login subfields (only for login-type ciphers).
 	if int(asFloat(cur["type"])) == CipherTypeLogin {
 		login, _ := cur["login"].(map[string]interface{})
-		if login == nil {
-			login = map[string]interface{}{}
-		}
-		outLogin := map[string]interface{}{
-			"username": login["username"],
-			"password": login["password"],
-			"totp":     login["totp"],
-		}
-		// Preserve existing URIs verbatim (normalized to {uri, match}).
-		if uris, ok := login["uris"].([]interface{}); ok {
-			norm := make([]interface{}, 0, len(uris))
-			for _, u := range uris {
-				um, _ := u.(map[string]interface{})
-				if um == nil {
-					continue
-				}
-				norm = append(norm, map[string]interface{}{"uri": um["uri"], "match": um["match"]})
-			}
-			outLogin["uris"] = norm
-		}
-		if v, ok := updates["username"]; ok {
-			if e, err := enc(v); err == nil {
-				outLogin["username"] = e
-			} else {
-				return err
-			}
-		}
-		if v, ok := updates["password"]; ok {
-			if e, err := enc(v); err == nil {
-				outLogin["password"] = e
-			} else {
-				return err
-			}
-		}
-		if v, ok := updates["totp"]; ok {
-			if e, err := enc(v); err == nil {
-				outLogin["totp"] = e
-			} else {
-				return err
-			}
-		}
-		if v, ok := updates["uri"]; ok {
-			e, err := enc(v)
-			if err != nil {
-				return err
-			}
-			outLogin["uris"] = []interface{}{map[string]interface{}{"uri": e, "match": nil}}
+		outLogin, err := buildLogin(login, updates, key)
+		if err != nil {
+			return err
 		}
 		body["login"] = outLogin
+	} else if _, ok := updates["passkey_counter"]; ok {
+		return fmt.Errorf("passkey_counter applies to login items only")
 	}
 
 	if len(customFields) > 0 {
