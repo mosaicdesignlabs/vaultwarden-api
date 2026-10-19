@@ -188,9 +188,21 @@ func NewAPIClient(baseURL, email, password, clientID, clientSecret string) *APIC
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		deviceID: uuid.New().String(),
+		deviceID: stableDeviceID(baseURL, email, clientID),
 		orgKeys:  make(map[string]SymmetricKey),
 	}
+}
+
+// stableDeviceID returns the same device identifier on every start for a given
+// server and account. Vaultwarden emails the account a "New Device Logged In"
+// alert for every unknown identifier, so a random one alerts on each restart.
+func stableDeviceID(baseURL, email, clientID string) string {
+	account := clientID
+	if account == "" {
+		account = strings.ToLower(email)
+	}
+	name := strings.TrimSuffix(baseURL, "/") + "#vaultwarden-api#" + account
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(name)).String()
 }
 
 // Authenticate performs the full login flow.
