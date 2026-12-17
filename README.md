@@ -4,7 +4,7 @@
 
 A lightweight, production-ready Go API that acts as a secrets bridge between your apps and Vaultwarden. No more scattered `.env` files, no more accidentally committed credentials.
 
-> **This is the [Mosaic Design Labs](https://mosaicdesignlabs.com) fork** of [Turbootzz/Vaultwarden-API](https://github.com/Turbootzz/Vaultwarden-API), which we run as the secrets bridge for our own services and AI agents. On top of upstream it adds full login items (TOTP, cards, passkeys kept on update), SSH-key items, create, update and delete with soft-delete and restore, collection awareness, scoped API keys with a value-free audit log, server-side TOTP and a password generator, and an MCP server for agents. Credit for the original project goes to Thijs Herman; the MIT licence is unchanged.
+> **This is the [Mosaic Design Labs](https://mosaicdesignlabs.com) fork** of [Turbootzz/vaultwarden-secrets-api](https://github.com/Turbootzz/vaultwarden-secrets-api), which we run as the secrets bridge for our own services and AI agents. On top of upstream it adds full login items (TOTP, cards, passkeys kept on update), SSH-key items, create, update and delete with soft-delete and restore, collection awareness, scoped API keys with a value-free audit log, server-side TOTP and a password generator, and an MCP server for agents. Credit for the original project goes to Thijs Herman; the MIT licence is unchanged.
 
 ## ✨ Highlights
 
@@ -39,9 +39,15 @@ A lightweight, production-ready Go API that acts as a secrets bridge between you
 
 ## Quick Start
 
-### 1. Pull and run with Docker
+### 1. Build and run with Docker
+
+We don't publish a prebuilt image for this fork; build it from source:
 
 ```bash
+git clone https://github.com/mosaicdesignlabs/vaultwarden-api.git
+cd vaultwarden-api
+docker build -t vaultwarden-api .
+
 docker run -d \
   --name vaultwarden-api \
   -p 8080:8080 \
@@ -49,7 +55,7 @@ docker run -d \
   -e VAULTWARDEN_EMAIL=you@example.com \
   -e VAULTWARDEN_PASSWORD=your-master-password \
   -e API_KEY=$(openssl rand -base64 32) \
-  ghcr.io/mosaicdesignlabs/vaultwarden-api:latest
+  vaultwarden-api
 ```
 
 ### 2. Fetch a secret
@@ -194,7 +200,7 @@ With API key credentials set, the service uses `client_credentials` grant which 
 ```yaml
 services:
   vaultwarden-api:
-    image: ghcr.io/mosaicdesignlabs/vaultwarden-api:latest
+    build: https://github.com/mosaicdesignlabs/vaultwarden-api.git#main
     container_name: vaultwarden-api
     restart: unless-stopped
     ports:
@@ -236,7 +242,7 @@ services:
     # ... your existing vaultwarden config ...
 
   vaultwarden-api:
-    image: ghcr.io/mosaicdesignlabs/vaultwarden-api:latest
+    build: https://github.com/mosaicdesignlabs/vaultwarden-api.git#main
     container_name: vaultwarden-api
     restart: unless-stopped
     ports:

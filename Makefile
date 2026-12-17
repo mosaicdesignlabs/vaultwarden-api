@@ -2,7 +2,7 @@
 
 # Variables
 APP_NAME=vaultwarden-api
-DOCKER_IMAGE=ghcr.io/turbootzz/$(APP_NAME)
+DOCKER_IMAGE?=$(APP_NAME)
 VERSION?=latest
 
 help: ## Show this help message
