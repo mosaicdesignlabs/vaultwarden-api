@@ -4,6 +4,8 @@
 
 A lightweight, production-ready Go API that acts as a secrets bridge between your apps and Vaultwarden. No more scattered `.env` files, no more accidentally committed credentials.
 
+> **This is the [Mosaic Design Labs](https://mosaicdesignlabs.com) fork** of [Turbootzz/Vaultwarden-API](https://github.com/Turbootzz/Vaultwarden-API), which we run as the secrets bridge for our own services and AI agents. On top of upstream it adds full login items (TOTP, cards, passkeys kept on update), SSH-key items, create, update and delete with soft-delete and restore, collection awareness, scoped API keys with a value-free audit log, server-side TOTP and a password generator, and an MCP server for agents. Credit for the original project goes to Thijs Herman; the MIT licence is unchanged.
+
 ## ✨ Highlights
 
 - **🚀 Zero external dependencies** — Pure Go binary, no Node.js, no Bitwarden CLI
@@ -47,7 +49,7 @@ docker run -d \
   -e VAULTWARDEN_EMAIL=you@example.com \
   -e VAULTWARDEN_PASSWORD=your-master-password \
   -e API_KEY=$(openssl rand -base64 32) \
-  ghcr.io/turbootzz/vaultwarden-api:latest
+  ghcr.io/mosaicdesignlabs/vaultwarden-api:latest
 ```
 
 ### 2. Fetch a secret
@@ -192,7 +194,7 @@ With API key credentials set, the service uses `client_credentials` grant which 
 ```yaml
 services:
   vaultwarden-api:
-    image: ghcr.io/turbootzz/vaultwarden-api:latest
+    image: ghcr.io/mosaicdesignlabs/vaultwarden-api:latest
     container_name: vaultwarden-api
     restart: unless-stopped
     ports:
@@ -234,7 +236,7 @@ services:
     # ... your existing vaultwarden config ...
 
   vaultwarden-api:
-    image: ghcr.io/turbootzz/vaultwarden-api:latest
+    image: ghcr.io/mosaicdesignlabs/vaultwarden-api:latest
     container_name: vaultwarden-api
     restart: unless-stopped
     ports:
